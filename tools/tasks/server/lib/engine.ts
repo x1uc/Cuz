@@ -167,7 +167,7 @@ export function serializeTaskItem(row: TaskItemRow): SerializedTaskItem {
 }
 
 /**
- * Idempotently materialize active weekly templates for `dateStr` into `tasks_items`.
+ * Materialize active weekly templates on matching dates from their local creation day onward.
  * Safe to call repeatedly; existing rows (including completed/cancelled ones) are never overwritten.
  */
 export async function ensureDateMaterialized(db: TasksDb, dateStr: string): Promise<void> {
@@ -182,6 +182,8 @@ export async function ensureDateMaterialized(db: TasksDb, dateStr: string): Prom
 
   const now = new Date()
   for (const tpl of activeTemplates) {
+    if (dateStr < getTodayDateStr(tpl.createdAt)) continue
+
     await db
       .insert(tasksItems)
       .values({
