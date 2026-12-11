@@ -1,13 +1,15 @@
 import { renderSVG } from 'uqr'
+import { handlePiMessage } from '../../../../channels/pi'
 import { runChannel } from '../../../../channels/worker'
 import type { MessageHandler } from '../../../../channels/types'
 import type { WechatStatus } from '../../shared/status'
-import { bindWechat, readAccount, saveAccount } from './binding'
+import { bindWechat } from './binding'
+import { loadWechatAccount, saveWechatAccount } from './credentials'
 import { createIlinkClient, type IlinkClient, type WechatAccount } from './ilink'
 import { createWechatChannel } from './plugin'
 
 export function createWechatService(
-  accountPath: string,
+  legacyAccountPath: string,
   handleMessage: MessageHandler,
   client: IlinkClient = createIlinkClient()
 ) {
@@ -36,7 +38,7 @@ export function createWechatService(
     status: () => status,
     async start() {
       try {
-        const account = await readAccount(accountPath)
+        const account = await loadWechatAccount(legacyAccountPath)
         if (account) listen(account)
       } catch (error) {
         reportError(error)
@@ -69,7 +71,7 @@ export function createWechatService(
           }
         }
       }, signal).then(async account => {
-        await saveAccount(accountPath, account)
+        await saveWechatAccount(account)
         listen(account)
       }).catch(reportError).finally(() => {
         binding = undefined
@@ -89,4 +91,4 @@ export function createWechatService(
   }
 }
 
-export const wechat = createWechatService('data/wechat/account.json', () => '已收到')
+export const wechat = createWechatService('data/wechat/account.json', handlePiMessage)

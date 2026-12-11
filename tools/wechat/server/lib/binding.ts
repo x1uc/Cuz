@@ -1,32 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { accountSchema, type IlinkClient, type WechatAccount } from './ilink'
-
-export async function readAccount(path: string): Promise<WechatAccount | undefined> {
-  const contents = await readFile(path, 'utf8').catch(error => {
-    if (error.code === 'ENOENT') return undefined
-    throw error
-  })
-  if (contents === undefined) return undefined
-  try {
-    return accountSchema.parse(JSON.parse(contents))
-  } catch {
-    throw new Error('微信凭据文件格式有误。请用 login 重新绑定。')
-  }
-}
-
-export async function saveAccount(path: string, account: WechatAccount) {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const temp = `${path}.${randomUUID()}.tmp`
-  await writeFile(temp, JSON.stringify(account), { mode: 0o600, flag: 'wx' })
-  try {
-    await rename(temp, path)
-  } finally {
-    await rm(temp, { force: true })
-  }
-}
 
 export async function bindWechat(
   client: IlinkClient,
@@ -74,5 +47,5 @@ export async function bindWechat(
     }
     signal.throwIfAborted()
   }
-  throw new Error('扫码绑定超时。请重新运行 login。')
+  throw new Error('扫码绑定超时，请重新扫码。')
 }

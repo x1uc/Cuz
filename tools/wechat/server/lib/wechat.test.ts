@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getSqliteClient } from '../../../../server/utils/sqlite'
 import { runChannel } from '../../../../channels/worker'
-import { bindWechat, saveAccount } from './binding'
+import { bindWechat } from './binding'
+import { loadWechatAccount, saveWechatAccount } from './credentials'
 import { createIlinkClient } from './ilink'
 import { createWechatChannel } from './plugin'
 import { createWechatService } from './service'
@@ -42,7 +43,10 @@ test('binding follows the redirect and submits the PIN before accepting credenti
 
 test('stores cursor and large message IDs, resumes an unsent reply, and ignores replays', async () => {
   const previousDb = process.env.DATABASE_URL
-  process.env.DATABASE_URL = 'file::memory:'
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-wechat-'))
+  const dbPath = join(directory, 'app.db')
+  const accountPath = join(directory, 'account.json')
+  process.env.DATABASE_URL = `file:${dbPath}`
   const account = {
     accountId: 'bot', ownerId: 'owner', token: 'token', origin: 'https://ilinkai.weixin.qq.com'
   }
@@ -96,8 +100,6 @@ test('stores cursor and large message IDs, resumes an unsent reply, and ignores 
     expect(rows.rows[0]?.external_id).toBe('18446744073709551614')
     expect(rows.rows[0]?.processed_at).toBeGreaterThan(0)
 
-    const directory = await mkdtemp(join(tmpdir(), 'workbench-wechat-'))
-    const accountPath = join(directory, 'account.json')
     const { promise: polled, resolve: onPoll } = Promise.withResolvers<string>()
     let stopped = false
     const appClient = createIlinkClient((_url, init) => new Promise((_resolve, reject) => {
@@ -109,18 +111,48 @@ test('stores cursor and large message IDs, resumes an unsent reply, and ignores 
     }))
     const service = createWechatService(accountPath, handle, appClient)
     try {
-      await saveAccount(accountPath, account)
+      await writeFile(accountPath, JSON.stringify(account), { mode: 0o600 })
       await service.start()
       expect(service.status()).toEqual({ state: 'bound' })
       expect(await polled).toBe('next')
+      expect(await loadWechatAccount(accountPath)).toEqual(account)
+      expect((await stat(dbPath)).mode & 0o777).toBe(0o600)
+      await expect(stat(accountPath)).rejects.toMatchObject({ code: 'ENOENT' })
     } finally {
       await service.close()
-      await rm(directory, { recursive: true, force: true })
     }
     expect(stopped).toBe(true)
+
+    const rebound = { ...account, token: 'new-token' }
+    await saveWechatAccount(rebound)
+    await writeFile(accountPath, JSON.stringify(account), { mode: 0o600 })
+    expect(await loadWechatAccount(accountPath)).toEqual(rebound)
+    expect((await stat(accountPath)).isFile()).toBe(true)
+
+    const interrupted = new AbortController()
+    const resumed = new AbortController()
+    const interruptedClient = createIlinkClient(async () => new Response(
+      `{"get_updates_buf":"after-interruption","msgs":[${message.replace('18446744073709551614', '18446744073709551615')}]}`
+    ))
+    await runChannel(createWechatChannel(account, interruptedClient), () => {
+      interrupted.abort()
+      throw new Error('Interrupted after a possible MCP write')
+    }, interrupted.signal)
+
+    const resumedClient = createIlinkClient(async (url, init) => {
+      if (url.pathname.endsWith('/sendmessage')) {
+        expect(JSON.parse(String(init.body)).msg.item_list[0].text_item.text).toContain('处理在回复前中断')
+      } else {
+        resumed.abort()
+      }
+      return Response.json({ ret: 0 })
+    })
+    await runChannel(createWechatChannel(account, resumedClient), handle, resumed.signal)
+    expect(handled).toBe(1)
   } finally {
     getSqliteClient().close()
     if (previousDb === undefined) delete process.env.DATABASE_URL
     else process.env.DATABASE_URL = previousDb
+    await rm(directory, { recursive: true, force: true })
   }
 })

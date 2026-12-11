@@ -17,16 +17,19 @@ export async function runChannel(
       const pending = await store.nextPending()
       if (pending) {
         const { channelId, accountId, conversationId, externalId, senderId, text, receivedAt } = pending
-        const reply = pending.replyText ?? await handleMessage({
-          channelId, accountId, conversationId, externalId, senderId, text, receivedAt
-        }, signal)
+        let reply = pending.replyText
+        if (reply === null) {
+          // A handler may write through MCP before returning its reply.
+          await store.saveReply(pending.id, '消息处理在回复前中断。如果请求涉及写入，请先在工作台确认结果。')
+          reply = await handleMessage({ channelId, accountId, conversationId, externalId, senderId, text, receivedAt }, signal)
+          if (reply !== null) await store.saveReply(pending.id, reply)
+        }
         if (reply !== null) {
-          if (pending.replyText === null) await store.saveReply(pending.id, reply)
           const key = JSON.stringify([channelId, accountId, conversationId, externalId])
           const clientId = `cindypivot-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
           await channel.reply(pending, reply, clientId, signal)
         }
-        await store.complete(pending.id)
+        await store.complete(pending.id, reply)
       } else {
         const cursor = await store.cursor()
         const batch = await channel.receive(cursor, signal)

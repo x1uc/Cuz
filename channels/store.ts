@@ -70,8 +70,8 @@ export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'acc
     async saveReply(id: number, replyText: string) {
       await db.update(messages).set({ replyText }).where(eq(messages.id, id))
     },
-    async complete(id: number) {
-      await db.update(messages).set({ processedAt: Date.now() }).where(eq(messages.id, id))
+    async complete(id: number, replyText: string | null) {
+      await db.update(messages).set({ processedAt: Date.now(), replyText }).where(eq(messages.id, id))
     }
   }
 }

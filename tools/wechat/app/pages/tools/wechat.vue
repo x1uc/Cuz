@@ -66,7 +66,7 @@ onBeforeUnmount(() => {
 
       <template v-if="status?.state === 'bound'">
         <p class="wechat-connected" role="status">已绑定</p>
-        <p>给微信里的 ClawBot 发一条私聊消息，工作台会回复「已收到」。</p>
+        <p>给微信里的 ClawBot 发一条私聊消息，例如「今天有什么任务？」</p>
       </template>
 
       <template v-else-if="status?.state === 'binding'">
