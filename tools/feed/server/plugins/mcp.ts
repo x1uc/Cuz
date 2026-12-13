@@ -71,7 +71,7 @@ export default defineNitroPlugin(() => {
         description: '将用户发来的文字与多媒体/文档（或从 Twitter 等外部平台收藏的帖子）合并发布为一条个人时间线博文。务必原封不动保留原始文本内容，不要改写或润色原文；收藏外部帖子时可附带原发帖人头像、昵称、handle 和原帖链接；AI 自己的评价请写入 aiInsight 字段。',
         inputSchema: {
           mediaId: z.string().uuid().optional().describe('仅在保存之前微信消息的附件时传入那条消息的工作台附件编号。本次消息附件自动附加。'),
-          content: z.string().optional().describe('原始正文文本（不要改写、润色或总结原文；与 attachments 至少填一项）'),
+          content: z.string().optional().describe('原样保留用户提供的正文。保存无配文的图片时省略此项，工作台会自动附加消息中的图片。'),
           source: z.string().optional().describe('来源渠道，如 twitter / telegram / mcp（默认 mcp）'),
           sourceRef: z.string().optional().describe('外部消息或原帖唯一 ID，用于幂等去重'),
           sourceUrl: z.string().optional().describe('原帖子链接（如 https://x.com/xxx/status/123456）'),
