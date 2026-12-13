@@ -248,12 +248,13 @@ export function createWechatDriver(
       return status
     },
 
-    async send(message: OutboundMessage, signal: AbortSignal): Promise<{ clientId: string }> {
+    async send(message: OutboundMessage, signal: AbortSignal) {
       if (!activeAccount || status.state !== 'connected') {
         throw new Error('微信尚未绑定，无法发送消息。')
       }
 
       const account = activeAccount
+      const sendSignal = AbortSignal.any([sessionController?.signal ?? lifetime.signal, signal])
       const recipient = message.recipient || account.ownerId
       const store = await openMessageStore({ id: WECHAT_CHANNEL_ID, accountId: account.accountId })
       const context = await store.latestReplyContext(recipient)
@@ -261,15 +262,24 @@ export function createWechatDriver(
         ? `cindypivot-out-${createHash('sha256').update(JSON.stringify([WECHAT_CHANNEL_ID, account.accountId, recipient, message.dedupeKey])).digest('hex').slice(0, 32)}`
         : `cindypivot-out-${randomBytes(16).toString('hex')}`
 
-      const sendSignal = AbortSignal.any([lifetime.signal, signal])
+      let textSent = false
       try {
         await client.sendText(account, recipient, context, message.text, clientId, sendSignal)
+        textSent = true
+        if (message.image) {
+          sendSignal.throwIfAborted()
+          const image = await message.image()
+          await client.sendImage(account, recipient, context, image, clientId + '-image', sendSignal)
+        }
         return { clientId }
       } catch (error) {
-        if (error instanceof ChannelNeedsBinding) {
+        if (error instanceof ChannelNeedsBinding && activeAccount === account) {
           activeAccount = undefined
           sessionController?.abort()
           status = { state: 'error', message: error.message }
+        }
+        if (textSent) {
+          return { clientId, imageError: error instanceof Error ? error.message : '图片发送失败' }
         }
         throw error
       }

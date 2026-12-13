@@ -16,7 +16,12 @@
   - `target` 省略或传 `'default'`：发送至用户配置的默认推送渠道（未配置或离线时自动回退到首个已连接渠道）；
   - `target: 'wechat'` 或 `['wechat', 'telegram']`：严格定向发送；
   - `target: 'all'`：并发广播至所有已连接且支持主动推送的渠道。
+- 微信任务提醒会先发送文字，再附当天日程图。插件可通过 `sendChannelMessage({ text, image: async () => pngBuffer })` 附图。文字成功但图片失败时，`ok` 为真，`allSucceeded` 为假，具体原因见对应渠道的 `imageError`。
 - **扩展飞书 / Telegram / Discord 等平台**：在 `channels/providers/<platform>/` 下实现 `channels/types.ts` 中的 `ChannelDriver`（入站长轮询可复用 `channels/worker.ts`、`channels/store.ts` 与 `channels/pi.ts`），随后在 `channels/registry.ts` 中注册即可自动接入管理页面与主动推送路由。
+
+### 日程图模板
+
+直接用浏览器打开 `tools/tasks/server/lib/dailyAgenda.html` 可预览示例数据并调整 HTML 和 CSS。自动提醒与测试提醒均由 Playwright 加载该模板和本地 `fonts/misans/` 字体，填入当天任务后截取 1200 像素宽的 PNG。部署时从项目根目录运行，保留模板和字体，并安装 Chrome 或 Chromium。可用 `CHROME_PATH` 指定浏览器可执行文件路径。
 
 Look at the [Nuxt documentation](https://nuxt.com/docs/getting-started/introduction) to learn more.
 

@@ -3,10 +3,15 @@ import { and, asc, eq, isNull, lte } from 'drizzle-orm'
 import type { SendChannelMessageInput } from '../../../../channels/types'
 import type { SendChannelMessageResult } from '../../../../shared/channels'
 import { tasksItems } from '../db/schema'
+import { renderAgenda } from './dailyAgenda'
 import {
   ensureDateMaterialized,
+  getConfiguredTimeZone,
+  getIsoWeekday,
   getTodayDateStr,
+  listTasksForDate,
   serializeTaskItem,
+  WEEKDAY_LABELS,
   type SerializedTaskItem,
   type TasksDb
 } from './engine'
@@ -75,8 +80,16 @@ export async function dispatchDueTaskReminders(
       const result = await send({
         text,
         source: 'tasks',
-        dedupeKey
+        dedupeKey,
+        async image() {
+          return renderAgenda(await listTasksForDate(db, today), serialized)
+        }
       })
+      for (const delivery of result.results) {
+        if (delivery.imageError) {
+          logger.warn(`[tasks] 日程图发送失败 (${row.id}, ${delivery.channelId}): ${delivery.imageError}`)
+        }
+      }
       if (result.ok) {
         sentCount += 1
       } else {
@@ -101,6 +114,89 @@ export async function dispatchDueTaskReminders(
     sentCount,
     failedCount,
     itemIds
+  }
+}
+
+function getCurrentLocalTimeStr(now: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: getConfiguredTimeZone(),
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(now)
+  const hh = parts.find(p => p.type === 'hour')?.value ?? '09'
+  const mm = parts.find(p => p.type === 'minute')?.value ?? '00'
+  return `${hh}:${mm}`
+}
+
+export async function triggerTaskReminderTest(
+  db: TasksDb,
+  send: TaskReminderSender,
+  options: {
+    now?: Date
+    logger?: Pick<Console, 'warn'>
+  } = {}
+) {
+  const now = options.now ?? new Date()
+  const logger = options.logger ?? console
+
+  const due = await dispatchDueTaskReminders(db, send, { now, logger })
+  if (due.itemIds.length > 0) {
+    return {
+      mode: 'due' as const,
+      ok: due.sentCount > 0,
+      allSucceeded: due.failedCount === 0,
+      sentCount: due.sentCount,
+      failedCount: due.failedCount,
+      itemIds: due.itemIds
+    }
+  }
+
+  const today = getTodayDateStr(now)
+  const todayTasks = await listTasksForDate(db, today)
+  const activeTasks = todayTasks.filter(task => task.status !== 'cancelled')
+  const weekday = getIsoWeekday(today)
+
+  const target: SerializedTaskItem =
+    activeTasks.find(task => task.status === 'pending')
+    ?? activeTasks[0]
+    ?? {
+      id: 'test_preview',
+      taskDate: today,
+      weekday,
+      weekdayLabel: WEEKDAY_LABELS[weekday] ?? '今日',
+      templateId: null,
+      isFromTemplate: false,
+      title: '测试提醒任务',
+      notes: '这是一条来自任务页面的测试提醒',
+      remindTime: getCurrentLocalTimeStr(now),
+      remindAt: now.toISOString(),
+      status: 'pending',
+      remindedAt: null,
+      completedAt: null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString()
+    }
+
+  const agendaTasks = activeTasks.length > 0 ? activeTasks : [target]
+  const delivery = await send({
+    text: formatTaskReminderMessage(target),
+    source: 'tasks',
+    image: async () => renderAgenda(agendaTasks, target)
+  })
+
+  for (const item of delivery.results) {
+    if (item.imageError) {
+      logger.warn(`[tasks] 测试日程图发送失败 (${item.channelId}): ${item.imageError}`)
+    }
+  }
+
+  return {
+    mode: 'test' as const,
+    ok: delivery.ok,
+    allSucceeded: delivery.allSucceeded,
+    taskTitle: target.title,
+    results: delivery.results
   }
 }
 

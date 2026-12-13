@@ -5,8 +5,8 @@ import { drizzle } from 'drizzle-orm/libsql'
 import type { SendChannelMessageInput } from '../../../../channels/types'
 import type { SendChannelMessageResult } from '../../../../shared/channels'
 import * as schema from '../db/schema'
-import { createAdhocTask, createTemplates, updateTaskItem } from './engine'
-import { dispatchDueTaskReminders, startTaskReminderPoller } from './reminders'
+import { createAdhocTask, createTemplates, listTasksForDate, updateTaskItem } from './engine'
+import { dispatchDueTaskReminders, startTaskReminderPoller, triggerTaskReminderTest } from './reminders'
 
 async function createTestDb() {
   const client = createClient({ url: ':memory:' })
@@ -73,6 +73,13 @@ test('dispatches due pending tasks once without retries and re-triggers when res
     expect(sent).toHaveLength(2)
     expect(sent[0]?.text).toBe('任务提醒（09:30）\n周日复盘\n备注：写进时间线')
     expect(sent[1]?.text).toBe('任务提醒（09:45）\n吃药')
+
+    const agenda = await sent[0]!.image!()
+    expect(agenda.subarray(1, 4).toString()).toBe('PNG')
+    // 2x Retina width (1200px) and dynamic content height
+    expect(agenda.readUInt32BE(16)).toBe(1200)
+    expect(agenda.readUInt32BE(20)).toBeGreaterThan(300)
+    expect(agenda.equals(await sent[1]!.image!())).toBe(false)
 
     // Second poll at the same/later time must not re-send
     const second = await dispatchDueTaskReminders(db, send, { now: new Date('2026-12-13T02:00:05.000Z') })
@@ -146,6 +153,47 @@ test('does not retry failed or throwing sends and poller stops cleanly on close'
     await Bun.sleep(60)
     await poller.close()
     expect(polled).toEqual(['任务提醒（09:30）\n轮询触发'])
+  } finally {
+    setSystemTime()
+    if (previousTimeZone === undefined) delete process.env.WORKBENCH_TIMEZONE
+    else process.env.WORKBENCH_TIMEZONE = previousTimeZone
+    client.close()
+  }
+})
+
+test('triggerTaskReminderTest dispatches due tasks first and falls back to preview without marking remindedAt', async () => {
+  const previousTimeZone = process.env.WORKBENCH_TIMEZONE
+  process.env.WORKBENCH_TIMEZONE = 'Asia/Shanghai'
+  const { client, db } = await createTestDb()
+  const now = new Date('2026-12-13T02:00:00.000Z') // 10:00 local
+  setSystemTime(now)
+
+  try {
+    const sent: Array<{ text: string; png: Buffer }> = []
+    const send = async (input: SendChannelMessageInput): Promise<SendChannelMessageResult> => {
+      const png = input.image ? await input.image() : Buffer.alloc(0)
+      sent.push({ text: input.text, png })
+      return { ok: true, allSucceeded: true, results: [{ channelId: 'wechat', ok: true, clientId: 'test-1' }] }
+    }
+
+    // 1. No tasks today -> sends synthetic test preview with PNG
+    const emptyRes = await triggerTaskReminderTest(db, send, { now })
+    expect(emptyRes).toMatchObject({ mode: 'test', ok: true, allSucceeded: true, taskTitle: '测试提醒任务' })
+    expect(sent[0]?.text).toContain('任务提醒（10:00）\n测试提醒任务')
+    expect(sent[0]?.png.subarray(1, 4).toString()).toBe('PNG')
+    expect(sent[0]?.png.readUInt32BE(16)).toBe(1200)
+
+    // 2. Only future task -> sends test preview using future task without setting remindedAt
+    const future = await createAdhocTask(db, { taskDate: '2026-12-13', title: '下午开会', remindTime: '15:00' })
+    const futureRes = await triggerTaskReminderTest(db, send, { now })
+    expect(futureRes).toMatchObject({ mode: 'test', ok: true, allSucceeded: true, taskTitle: '下午开会' })
+    expect((await listTasksForDate(db, '2026-12-13')).find(t => t.id === future.id)?.remindedAt).toBeNull()
+
+    // 3. Due task exists -> dispatches due mode and marks remindedAt
+    const due = await createAdhocTask(db, { taskDate: '2026-12-13', title: '立刻提醒', remindTime: '09:50' })
+    const dueRes = await triggerTaskReminderTest(db, send, { now })
+    expect(dueRes).toMatchObject({ mode: 'due', ok: true, allSucceeded: true, sentCount: 1, itemIds: [due.id] })
+    expect((await listTasksForDate(db, '2026-12-13')).find(t => t.id === due.id)?.remindedAt).not.toBeNull()
   } finally {
     setSystemTime()
     if (previousTimeZone === undefined) delete process.env.WORKBENCH_TIMEZONE

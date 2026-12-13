@@ -101,7 +101,7 @@ export function createChannelManager(drivers: ChannelDriver[]) {
         throw new Error('消息正文不能为空。')
       }
 
-      const timeoutSignal = AbortSignal.timeout(input.timeoutMs ?? DEFAULT_SEND_TIMEOUT_MS)
+      const timeoutSignal = AbortSignal.timeout(input.timeoutMs ?? (input.image ? 60_000 : DEFAULT_SEND_TIMEOUT_MS))
       const signal = input.signal
         ? AbortSignal.any([input.signal, timeoutSignal])
         : timeoutSignal
@@ -140,6 +140,7 @@ export function createChannelManager(drivers: ChannelDriver[]) {
 
       const outbound = {
         text: input.text,
+        image: input.image,
         source: input.source,
         dedupeKey: input.dedupeKey,
         recipient: input.recipient
@@ -158,8 +159,8 @@ export function createChannelManager(drivers: ChannelDriver[]) {
         }
 
         try {
-          const { clientId } = await driver.send(outbound, signal)
-          return { channelId, ok: true, clientId }
+          const delivery = await driver.send(outbound, signal)
+          return { channelId, ok: true, ...delivery }
         } catch (error) {
           return {
             channelId,
@@ -171,7 +172,7 @@ export function createChannelManager(drivers: ChannelDriver[]) {
 
       return {
         ok: results.some(result => result.ok),
-        allSucceeded: results.length > 0 && results.every(result => result.ok),
+        allSucceeded: results.length > 0 && results.every(result => result.ok && !result.imageError),
         results
       }
     }

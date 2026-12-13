@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>今日安排</title>
+  <style>
+    @font-face { font-family: MiSans; font-weight: 400; src: url('../../../../fonts/misans/MiSans-Regular.ttf'); }
+    @font-face { font-family: MiSans; font-weight: 500; src: url('../../../../fonts/misans/MiSans-Medium.ttf'); }
+    @font-face { font-family: MiSans; font-weight: 700; src: url('../../../../fonts/misans/MiSans-Bold.ttf'); }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      width: 600px;
+      margin: 0 auto;
+      padding: 24px;
+      background: #F3EFE4;
+      color: #121212;
+      font: 500 16px/1.4 MiSans, sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      border: 2px solid #121212;
+      background: #F9F6EE;
+    }
+
+    header {
+      display: flex;
+      border-bottom: 2px solid #121212;
+    }
+
+    #day {
+      width: 112px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px 0;
+      background: #1E40AF;
+      color: #FFFFFF;
+      font-size: 48px;
+      font-weight: 700;
+      line-height: 1;
+      border-right: 2px solid #121212;
+    }
+
+    .head-mid {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 14px 18px;
+      border-right: 2px solid #121212;
+    }
+
+    #meta {
+      font-size: 13px;
+      font-weight: 500;
+      color: #55524A;
+    }
+
+    h1 {
+      margin: 4px 0 0;
+      font-size: 22px;
+      font-weight: 700;
+      line-height: 1.25;
+      color: #121212;
+    }
+
+    .head-stat {
+      width: 96px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 8px;
+      background: #F5B700;
+      color: #121212;
+    }
+
+    #summary {
+      font-size: 22px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .stat-label {
+      font-size: 12px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+
+    section {
+      display: flex;
+      flex-direction: column;
+    }
+
+    article {
+      display: flex;
+      align-items: flex-start;
+      padding: 15px 18px;
+      border-bottom: 2px solid #121212;
+    }
+
+    article:last-child {
+      border-bottom: none;
+    }
+
+    time {
+      width: 66px;
+      flex-shrink: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: #1E40AF;
+    }
+
+    .body {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .title {
+      font-size: 16px;
+      font-weight: 500;
+      color: #121212;
+      line-height: 1.4;
+    }
+
+    p {
+      margin: 6px 0 0;
+      font-size: 13px;
+      font-weight: 500;
+      color: #5E5A50;
+      line-height: 1.45;
+      white-space: pre-line;
+    }
+
+    p:empty {
+      display: none;
+    }
+
+    .done time,
+    .done .title {
+      color: #8C887E;
+    }
+
+    .done .title {
+      text-decoration: line-through;
+    }
+
+    .current {
+      background: #F5B700;
+    }
+
+    .current time {
+      color: #121212;
+    }
+
+    .current .title {
+      font-weight: 700;
+      color: #121212;
+    }
+
+    .current p {
+      color: #2E2A1F;
+    }
+
+    .tag {
+      font-size: 12px;
+      font-weight: 700;
+      background: #D62828;
+      color: #FFFFFF;
+      padding: 3px 8px;
+      margin-left: 10px;
+      flex-shrink: 0;
+      line-height: 1.25;
+    }
+
+    .tag:empty {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div id="day"></div>
+      <div class="head-mid">
+        <div id="meta"></div>
+        <h1>今日安排</h1>
+      </div>
+      <div class="head-stat">
+        <div id="summary"></div>
+        <span class="stat-label">已完成</span>
+      </div>
+    </header>
+    <section></section>
+  </main>
+
+  <template>
+    <article>
+      <time></time>
+      <div class="body">
+        <div class="title"></div>
+        <p></p>
+      </div>
+      <small class="tag"></small>
+    </article>
+  </template>
+
+  <script>
+    const WEEKDAY_MAP = {
+      '周一': '星期一',
+      '周二': '星期二',
+      '周三': '星期三',
+      '周四': '星期四',
+      '周五': '星期五',
+      '周六': '星期六',
+      '周日': '星期日'
+    }
+
+    async function renderAgenda({ rows, current }) {
+      const [year, month, day] = current.taskDate.split('-')
+      const weekday = WEEKDAY_MAP[current.weekdayLabel] || current.weekdayLabel
+      document.querySelector('#day').textContent = day ? String(Number(day)) : current.taskDate
+      document.querySelector('#meta').textContent = year && month
+        ? `${year}年${Number(month)}月 · ${weekday}`
+        : `${current.taskDate} · ${weekday}`
+
+      const completed = rows.filter(task => task.status === 'done').length
+      document.querySelector('#summary').textContent = `${completed}/${rows.length}`
+
+      const list = document.querySelector('section')
+      const template = document.querySelector('template')
+      list.replaceChildren()
+
+      for (const task of rows) {
+        const row = template.content.firstElementChild.cloneNode(true)
+        const active = task.id === current.id
+        const done = task.status === 'done'
+        row.classList.toggle('current', active)
+        row.classList.toggle('done', done && !active)
+        row.querySelector('time').textContent = task.remindTime
+        row.querySelector('.title').textContent = task.title
+        row.querySelector('.tag').textContent = active ? '当前' : ''
+        row.querySelector('p').textContent = (active || !done) ? (task.notes || '') : ''
+        list.append(row)
+      }
+
+      await document.fonts.ready
+      if (document.documentElement.scrollHeight > 8000) {
+        throw new Error('当天日程超出单张图片高度限制。')
+      }
+    }
+
+    // Opening this file directly previews the Bauhaus layout with sample data.
+    if (!new URLSearchParams(location.search).has('render')) {
+      const rows = [
+        { id: 't1', remindTime: '08:00', title: '晨间拉伸 & 补水 500ml', status: 'done', notes: null },
+        { id: 't2', remindTime: '10:30', title: '整理本周 Feed 灵感并写 AI 总结', status: 'done', notes: null },
+        { id: 't3', remindTime: '17:00', title: '周日复盘：核对 MiSans 日程卡片渲染效果与树莓派部署清单', status: 'pending', notes: '确认字体打包体积和微信端查看清晰度，顺便清理测试数据' },
+        { id: 't4', remindTime: '19:30', title: '给家里老人打电话确认下周体检时间安排', status: 'pending', notes: null },
+        { id: 't5', remindTime: '22:15', title: '睡前阅读 30 分钟', status: 'pending', notes: null }
+      ]
+      renderAgenda({ rows, current: { ...rows[2], taskDate: '2026-12-13', weekdayLabel: '周日' } })
+    }
+  </script>
+</body>
+</html>

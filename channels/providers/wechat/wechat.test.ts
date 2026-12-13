@@ -1,3 +1,4 @@
+import { createDecipheriv } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -120,7 +121,24 @@ test('stores cursor and large message IDs, resumes an unsent reply, ignores repl
     let sessionExpired = false
     const outboundBodies: Array<Record<string, unknown>> = []
 
+    let uploadKey = ''
+    let uploaded = Buffer.alloc(0)
+    let uploadFailed = false
     const appClient = createIlinkClient((url, init) => {
+      if (url.pathname.endsWith('/getuploadurl')) {
+        const ticket = JSON.parse(String(init.body))
+        uploadKey = ticket.aeskey
+        expect(ticket.to_user_id).toBe('owner')
+        expect(ticket.media_type).toBe(1)
+        return Promise.resolve(Response.json({ upload_param: 'key+1' }))
+      }
+      if (url.pathname === '/c2c/upload') {
+        expect(url.searchParams.get('encrypted_query_param')).toBe('key+1')
+        const decipher = createDecipheriv('aes-128-ecb', Buffer.from(uploadKey, 'hex'), null)
+        uploaded = Buffer.concat([decipher.update(init.body as Buffer), decipher.final()])
+        return Promise.resolve(uploadFailed ? new Response(null, { status: 500 })
+          : new Response(null, { headers: { 'x-encrypted-param': 'download' } }))
+      }
       if (url.pathname.endsWith('/sendmessage')) {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         outboundBodies.push(body)
@@ -151,6 +169,33 @@ test('stores cursor and large message IDs, resumes an unsent reply, ignores repl
       expect(firstSend.clientId).toBe(secondSend.clientId)
       expect((outboundBodies[0] as { msg: { context_token: string; to_user_id: string } }).msg.context_token).toBe('reply-context')
       expect((outboundBodies[0] as { msg: { to_user_id: string } }).msg.to_user_id).toBe('owner')
+
+      const reminder = {
+        text: '任务提醒',
+        dedupeKey: 'task-2',
+        image: async () => Buffer.from('agenda')
+      }
+      const delivery = await driver.send!(reminder, AbortSignal.timeout(2_000))
+      expect(uploaded.toString()).toBe('agenda')
+      expect(outboundBodies[2]).toMatchObject({ msg: { client_id: delivery.clientId, item_list: [{ type: 1 }] } })
+      expect(outboundBodies[3]).toMatchObject({
+        msg: {
+          client_id: delivery.clientId + '-image',
+          context_token: 'reply-context',
+          to_user_id: 'owner',
+          item_list: [{
+            type: 2,
+            image_item: {
+              mid_size: 16,
+              media: { encrypt_query_param: 'download', aes_key: Buffer.from(uploadKey).toString('base64') }
+            }
+          }]
+        }
+      })
+      uploadFailed = true
+      const partial = await driver.send!({ ...reminder, dedupeKey: 'task-3' }, AbortSignal.timeout(2_000))
+      expect(partial.imageError).toBe('微信图片上传失败。')
+      expect(outboundBodies).toHaveLength(5)
 
       // Submitting PIN when not waiting throws 409 ChannelActionError
       await expect(driver.handleAction!({ action: 'pin', pin: '1234' })).rejects.toMatchObject({

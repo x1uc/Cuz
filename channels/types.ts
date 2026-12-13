@@ -39,6 +39,8 @@ export class ChannelActionError extends Error {
 }
 
 export interface OutboundMessage {
+  /** Render only after the text has been accepted by an image-capable channel. */
+  image?: () => Promise<Buffer>
   text: string
   source?: string
   dedupeKey?: string
@@ -57,5 +59,5 @@ export interface ChannelDriver {
   start(): Promise<void>
   close(): Promise<void>
   handleAction?(payload: unknown): Promise<ChannelStatus> | ChannelStatus
-  send?(message: OutboundMessage, signal: AbortSignal): Promise<{ clientId: string }>
+  send?(message: OutboundMessage, signal: AbortSignal): Promise<{ clientId: string; imageError?: string }>
 }

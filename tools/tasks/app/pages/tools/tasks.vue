@@ -56,6 +56,8 @@ const selectedDate = ref<string>('')
 const todayStr = ref<string>('')
 const windowOffsetDays = ref<number>(0)
 const errorMsg = ref<string | null>(null)
+const isTestingReminder = ref(false)
+const noticeMsg = ref<{ ok: boolean; text: string } | null>(null)
 
 // Daily composer state
 const newTitle = ref('')
@@ -323,6 +325,61 @@ const removeTemplate = async (tpl: TaskTemplate) => {
     errorMsg.value = '删除模板失败'
   }
 }
+
+type ReminderTestResponse =
+  | {
+      mode: 'due'
+      ok: boolean
+      allSucceeded: boolean
+      sentCount: number
+      failedCount: number
+      itemIds: string[]
+    }
+  | {
+      mode: 'test'
+      ok: boolean
+      allSucceeded: boolean
+      taskTitle: string
+      results: Array<{ channelId: string; ok: boolean; error?: string; imageError?: string }>
+    }
+
+const triggerReminderTest = async () => {
+  if (isTestingReminder.value) return
+  isTestingReminder.value = true
+  errorMsg.value = null
+  noticeMsg.value = null
+
+  try {
+    const res = await $fetch<ReminderTestResponse>('/api/tasks/reminders/test', {
+      method: 'POST'
+    })
+    if (res.mode === 'due') {
+      await refreshDaily()
+      if (res.ok && res.allSucceeded) {
+        noticeMsg.value = { ok: true, text: `已立即触发定时器，推送 ${res.sentCount} 条到期提醒` }
+      } else if (res.ok) {
+        noticeMsg.value = { ok: false, text: `已推送 ${res.sentCount} 条到期提醒，另有 ${res.failedCount} 条失败或日程图未送达` }
+      } else {
+        noticeMsg.value = { ok: false, text: `触发 ${res.itemIds.length} 条到期提醒，但未能送达（请检查消息渠道连接）` }
+      }
+      return
+    }
+
+    if (res.ok && res.allSucceeded) {
+      noticeMsg.value = { ok: true, text: `已发送测试提醒（含日程图）：${res.taskTitle}` }
+    } else if (res.ok) {
+      const imageErr = res.results.find(item => item.imageError)?.imageError
+      noticeMsg.value = { ok: false, text: `文字已发送，但日程图失败：${imageErr || '未知错误'}` }
+    } else {
+      const err = res.results.find(item => !item.ok && item.error)?.error
+      noticeMsg.value = { ok: false, text: `测试提醒发送失败：${err || '当前没有已连接的消息渠道'}` }
+    }
+  } catch {
+    errorMsg.value = '触发提醒测试失败'
+  } finally {
+    isTestingReminder.value = false
+  }
+}
 </script>
 
 <template>
@@ -337,27 +394,46 @@ const removeTemplate = async (tpl: TaskTemplate) => {
           </span>
         </div>
 
-        <nav class="tk-tabs" aria-label="视图切换">
+        <div class="tk-topbar-right">
           <button
             type="button"
-            class="tk-tab"
-            :class="{ 'is-active': activeTab === 'daily' }"
-            @click="activeTab = 'daily'"
+            class="tk-test-btn"
+            :disabled="isTestingReminder"
+            @click="triggerReminderTest"
           >
-            每日清单
+            {{ isTestingReminder ? '发送中...' : '提醒测试' }}
           </button>
-          <button
-            type="button"
-            class="tk-tab"
-            :class="{ 'is-active': activeTab === 'templates' }"
-            @click="activeTab = 'templates'"
-          >
-            周模板
-          </button>
-        </nav>
+
+          <nav class="tk-tabs" aria-label="视图切换">
+            <button
+              type="button"
+              class="tk-tab"
+              :class="{ 'is-active': activeTab === 'daily' }"
+              @click="activeTab = 'daily'"
+            >
+              每日清单
+            </button>
+            <button
+              type="button"
+              class="tk-tab"
+              :class="{ 'is-active': activeTab === 'templates' }"
+              @click="activeTab = 'templates'"
+            >
+              周模板
+            </button>
+          </nav>
+        </div>
       </header>
 
       <p v-if="errorMsg" class="tk-error">{{ errorMsg }}</p>
+      <p
+        v-if="noticeMsg"
+        class="tk-notice"
+        :class="noticeMsg.ok ? 'is-ok' : 'is-warn'"
+        role="status"
+      >
+        {{ noticeMsg.text }}
+      </p>
 
       <!-- VIEW 1: DAILY SCHEDULE -->
       <template v-if="activeTab === 'daily'">
@@ -726,6 +802,34 @@ const removeTemplate = async (tpl: TaskTemplate) => {
   color: var(--wb-muted);
 }
 
+.tk-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tk-test-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--wb-border);
+  border-radius: 0;
+  background: var(--wb-surface);
+  color: var(--wb-ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tk-test-btn:hover:not(:disabled) {
+  background: var(--wb-hover);
+  border-color: var(--wb-border-strong);
+}
+
+.tk-test-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .tk-tabs {
   display: flex;
   border: 1px solid var(--wb-border);
@@ -751,12 +855,21 @@ const removeTemplate = async (tpl: TaskTemplate) => {
   color: var(--wb-btn-primary-fg);
 }
 
-.tk-error {
+.tk-error,
+.tk-notice {
   margin: 0;
   padding: 10px 18px;
   border-bottom: 1px solid var(--wb-border);
   font-size: 13px;
+}
+
+.tk-error,
+.tk-notice.is-warn {
   color: var(--wb-danger);
+}
+
+.tk-notice.is-ok {
+  color: var(--wb-timer-accent);
 }
 
 /* Calendar Strip */

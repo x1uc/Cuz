@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { isLosslessNumber, parse } from 'lossless-json'
 import { z } from 'zod'
 import { ChannelNeedsBinding } from '../../types'
@@ -29,6 +29,10 @@ export const accountSchema = z.object({
 export type WechatAccount = z.infer<typeof accountSchema>
 
 const codes = z.object({ ret: z.number().optional(), errcode: z.number().optional() })
+const uploadTicket = codes.extend({
+  upload_full_url: z.string().optional(),
+  upload_param: z.string().optional()
+})
 const qrCode = codes.extend({ qrcode: nonEmpty, qrcode_img_content: nonEmpty })
 const qrStatus = codes.extend({
   status: nonEmpty,
@@ -92,6 +96,25 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
     return result.data
   }
 
+  function sendItem(account: WechatAccount, recipient: string, context: string, item: object, clientId: string, signal: AbortSignal) {
+    return request('/ilink/bot/sendmessage', codes, {
+      ...account,
+      signal,
+      body: {
+        msg: {
+          from_user_id: '',
+          to_user_id: recipient,
+          client_id: clientId,
+          message_type: 2,
+          message_state: 2,
+          context_token: context || undefined,
+          item_list: [item]
+        },
+        base_info: baseInfo
+      }
+    })
+  }
+
   return {
     getQrCode(signal: AbortSignal) {
       return request('/ilink/bot/get_bot_qrcode?bot_type=3', qrCode, {
@@ -111,22 +134,60 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
       })
     },
     sendText(account: WechatAccount, recipient: string, context: string, text: string, clientId: string, signal: AbortSignal) {
-      return request('/ilink/bot/sendmessage', codes, {
+      return sendItem(account, recipient, context, { type: 1, text_item: { text } }, clientId, signal)
+    },
+    async sendImage(account: WechatAccount, recipient: string, context: string, image: Buffer, clientId: string, signal: AbortSignal) {
+      signal.throwIfAborted()
+      const filekey = randomBytes(16).toString('hex')
+      const key = randomBytes(16)
+      // iLink requires AES-128-ECB with PKCS#7 padding for the CDN payload.
+      const cipher = createCipheriv('aes-128-ecb', key, null)
+      const encrypted = Buffer.concat([cipher.update(image), cipher.final()])
+      const ticket = await request('/ilink/bot/getuploadurl', uploadTicket, {
         ...account,
         signal,
         body: {
-          msg: {
-            from_user_id: '',
-            to_user_id: recipient,
-            client_id: clientId,
-            message_type: 2,
-            message_state: 2,
-            context_token: context || undefined,
-            item_list: [{ type: 1, text_item: { text } }]
-          },
+          filekey,
+          media_type: 1,
+          to_user_id: recipient,
+          rawsize: image.length,
+          rawfilemd5: createHash('md5').update(image).digest('hex'),
+          filesize: encrypted.length,
+          no_need_thumb: true,
+          aeskey: key.toString('hex'),
           base_info: baseInfo
         }
       })
+      const url = new URL(ticket.upload_full_url || 'https://novac2c.cdn.weixin.qq.com/c2c/upload')
+      if (!ticket.upload_full_url) {
+        if (!ticket.upload_param) throw new Error('微信未返回图片上传参数。')
+        url.searchParams.set('encrypted_query_param', ticket.upload_param)
+        url.searchParams.set('filekey', filekey)
+      }
+      if (url.protocol !== 'https:' || !url.hostname.endsWith('.weixin.qq.com') || url.username || url.password) {
+        throw new Error('微信图片上传地址无效。')
+      }
+      const response = await fetcher(url, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: encrypted,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+      })
+      const downloadParam = response.headers.get('x-encrypted-param')?.trim()
+      await response.body?.cancel()
+      if (response.status !== 200 || !downloadParam) throw new Error('微信图片上传失败。')
+      return sendItem(account, recipient, context, {
+        type: 2,
+        image_item: {
+          media: {
+            encrypt_query_param: downloadParam,
+            aes_key: Buffer.from(key.toString('hex')).toString('base64'),
+            encrypt_type: 1
+          },
+          mid_size: encrypted.length
+        }
+      }, clientId, signal)
     }
   }
 }

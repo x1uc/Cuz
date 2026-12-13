@@ -34,6 +34,7 @@ export interface ChannelDeliveryResult {
   channelId: string
   ok: boolean
   clientId?: string
+  imageError?: string
   error?: string
 }
 
