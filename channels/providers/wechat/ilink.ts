@@ -30,6 +30,7 @@ export const accountSchema = z.object({
 export type WechatAccount = z.infer<typeof accountSchema>
 
 const codes = z.object({ ret: z.number().optional(), errcode: z.number().optional() })
+const config = codes.extend({ typing_ticket: nonEmpty.optional() })
 const uploadTicket = codes.extend({
   upload_full_url: z.string().optional(),
   upload_param: z.string().optional()
@@ -54,7 +55,7 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
     path: string,
     schema: z.ZodType<T>,
     { origin = defaultOrigin, token, body, timeout = 15_000, signal }: {
-      origin?: string; token?: string; body?: object; timeout?: number; signal: AbortSignal
+      origin?: string; token?: string; body?: object; timeout?: number; signal?: AbortSignal
     }
   ): Promise<T> {
     const headers = new Headers({
@@ -72,7 +73,7 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
       method: body ? 'POST' : 'GET',
       body: body && JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)])
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout)
     })
     if (token && response.status === 401) throw new ChannelNeedsBinding('微信凭据已失效，请重新扫码绑定。')
     if (!response.ok) throw new Error(`iLink HTTP ${response.status}`)
@@ -135,6 +136,19 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
     getUpdates(account: WechatAccount, cursor: string, timeout: number, signal: AbortSignal) {
       return request('/ilink/bot/getupdates', updates, {
         ...account, body: { get_updates_buf: cursor, base_info: baseInfo }, timeout, signal
+      })
+    },
+    async getTypingTicket(account: WechatAccount, recipient: string, context: string, signal: AbortSignal) {
+      const result = await request('/ilink/bot/getconfig', config, {
+        ...account, signal, timeout: 3000,
+        body: { ilink_user_id: recipient, context_token: context || undefined, base_info: baseInfo }
+      })
+      return result.typing_ticket
+    },
+    sendTyping(account: WechatAccount, recipient: string, ticket: string, typing: boolean) {
+      return request('/ilink/bot/sendtyping', codes, {
+        ...account, timeout: 3000,
+        body: { ilink_user_id: recipient, typing_ticket: ticket, status: typing ? 1 : 2, base_info: baseInfo }
       })
     },
     sendText(account: WechatAccount, recipient: string, context: string, text: string, clientId: string, signal: AbortSignal) {

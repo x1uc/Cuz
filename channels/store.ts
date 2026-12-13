@@ -179,20 +179,24 @@ export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'acc
       return row?.cursor ?? ''
     },
     async ingest(batch: ChannelMessage[], cursor: string) {
-      await db.transaction(async tx => {
-        for (const message of batch) {
-          await tx.insert(messages).values({ ...message, ...account }).onConflictDoNothing()
-        }
-        await tx.insert(cursors).values({ ...account, cursor }).onConflictDoUpdate({
-          target: [cursors.channelId, cursors.accountId],
-          set: { cursor }
-        })
+      const advance = db.insert(cursors).values({ ...account, cursor }).onConflictDoUpdate({
+        target: [cursors.channelId, cursors.accountId],
+        set: { cursor }
       })
+      if (!batch.length) {
+        await advance
+        return []
+      }
+      // Commit the cursor and new rows together without yielding inside a write transaction.
+      const [inserted] = await db.batch([
+        db.insert(messages).values(batch.map(message => ({ ...message, ...account }))).onConflictDoNothing().returning(),
+        advance
+      ])
+      return inserted.sort((a, b) => a.id - b.id)
     },
-    async nextPending() {
-      const [row] = await db.select().from(messages)
-        .where(and(sameAccount, isNull(messages.processedAt))).orderBy(asc(messages.id)).limit(1)
-      return row
+    async pending() {
+      return db.select().from(messages)
+        .where(and(sameAccount, isNull(messages.processedAt))).orderBy(asc(messages.id))
     },
     async saveReply(id: number, replyText: string) {
       await db.update(messages).set({ replyText, media: null }).where(eq(messages.id, id))

@@ -1,10 +1,10 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { openMediaTurn, type ChannelFile } from './attachments'
+import { promptPi } from './pi-rpc'
 import type { MessageHandler } from './types'
 
 const CHANNEL_LABELS: Record<string, string> = {
@@ -20,7 +20,9 @@ const systemPrompt = [
   '保存纯图片时省略 content，除非用户提供或明确要求生成配文。工作台附件编号、操作指令和助手回复都不是配文。',
   '涉及工作台中的任务、提醒或时间线时，使用工作台 MCP 工具查询或执行用户明确要求的操作。',
   '用户明确要求保存到 Timeline 时调用 feed_create_post。本条消息的图片和语音由工作台自动附加，附件编号由工作台提供，不要猜测文件路径。',
-  '保存之前消息的附件时，必须将对应消息的附件编号传入 mediaId。只在用户明确指定时引用历史附件。核对返回的 attachments 后再报告保存结果。',
+  '只有引用已回复消息的附件时才传入对应的 mediaId。只在用户明确指定时引用历史附件。核对返回的 attachments 后再报告保存结果。',
+  '回答被打断时结合上下文，以最新指令为准。检查已经完成的工具结果，不重复写入。未回复的附件会自动附加，无需重复引用。保存时保留用户原文和语音转写，排除发布指令。',
+  '保存成功时只回复“已保存到 Timeline。”。附件缺失时简短说明。不要复述正文、转写或文件信息。除非用户明确询问编号，任何回复都不展示内部编号。',
   '工具调用失败时，说明结果未确认。'
 ].join('\n')
 
@@ -32,24 +34,10 @@ function imageExtension(image: Buffer) {
   return undefined
 }
 
-type PiMessage = Parameters<MessageHandler>[0]
-const queues = new Map<string, Promise<unknown>>()
-
-export const handlePiMessage: MessageHandler = async (message, signal) => {
+export const handlePiMessage: MessageHandler = async (message, signal, context) => {
   const { channelId, accountId, conversationId } = message
   const session = createHash('sha256').update(JSON.stringify([channelId, accountId, conversationId])).digest('hex')
-  const previous = queues.get(session) ?? Promise.resolve()
-  const turn = previous.catch(() => undefined).then(() => runPi(message, session, signal))
-  queues.set(session, turn)
-  try {
-    return await turn
-  } finally {
-    if (queues.get(session) === turn) queues.delete(session)
-  }
-}
-
-async function runPi(message: PiMessage, session: string, signal: AbortSignal) {
-  const { channelId, text, images = [], recordings = [] } = message
+  const { text, images = [], recordings = [] } = message
   const imageOnly = images.length > 0 && !text.trim() && !recordings.length
   signal.throwIfAborted()
   const userExecutable = join(homedir(), '.local', 'bin', 'pi')
@@ -61,21 +49,15 @@ async function runPi(message: PiMessage, session: string, signal: AbortSignal) {
   const sessions = resolve('data/pi-sessions')
   const sessionPath = join(sessions, session + '.jsonl')
   let mediaTurn: ReturnType<typeof openMediaTurn> | undefined
-  let directory: string | undefined
   try {
     await mkdir(sessions, { recursive: true, mode: 0o700 })
-    const files: string[] = []
+    const inputImages = []
     const attachments: ChannelFile[] = []
-    if (images.length) {
-      directory = await mkdtemp(join(tmpdir(), 'cuz-images-'))
-      for (const image of images) {
-        const extension = imageExtension(image)
-        if (!extension) return '暂时无法读取这张图片，请发送 JPG、PNG、GIF 或 WebP 图片。'
-        const path = join(directory, `${files.length}.${extension}`)
-        await writeFile(path, image)
-        attachments.push({ filename: `image-${files.length + 1}.${extension}`, data: image })
-        files.push('@' + path)
-      }
+    for (const image of images) {
+      const extension = imageExtension(image)
+      if (!extension) return '暂时无法读取这张图片，请发送 JPG、PNG、GIF 或 WebP 图片。'
+      inputImages.push({ type: 'image' as const, data: image.toString('base64'), mimeType: extension === 'jpg' ? 'image/jpeg' : 'image/' + extension })
+      attachments.push({ filename: `image-${attachments.length + 1}.${extension}`, data: image })
     }
     for (const [index, recording] of recordings.entries()) {
       attachments.push({
@@ -85,47 +67,39 @@ async function runPi(message: PiMessage, session: string, signal: AbortSignal) {
         original: { data: recording.original, filename: recording.filename }
       })
     }
-    mediaTurn = openMediaTurn(session, attachments, message.missingVoice)
+    const previousCount = context?.files.length ?? 0
+    mediaTurn = openMediaTurn(session, attachments, message.missingVoice, context)
     const { token, mediaId } = mediaTurn
     const prompt = [
+      previousCount && `本轮已有 ${previousCount} 个未回复附件，保存时由工作台自动附加，请勿重复引用。`,
       mediaId && `工作台附件编号 mediaId=${mediaId}（${images.length} 张图片，${recordings.length} 段录音）`,
       message.missingVoice && '微信只提供了可用的转写，原录音不可用，请告知用户。',
       text.trim() && `${channelLabel}消息正文：\n${text.trim()}`
     ].filter(Boolean).join('\n')
-    const reply = await new Promise<string>((resolveReply, reject) => {
-      const child = execFile(executable, [
-        '--print', '--session', sessionPath, '--no-approve',
-        '--no-extensions',
-        ...(imageOnly ? ['--no-tools'] : [
-          '--extension', 'builtin:mcp',
-          '--extension', resolve('channels/pi-workbench.mjs'),
-          '--tools', 'mcp__cindypivot_workbench__*'
-        ]),
-        '--no-context-files', '--no-skills', '--no-prompt-templates',
-        '--append-system-prompt', systemPrompt, ...files
-      ], {
-        env: { ...process.env, WORKBENCH_MCP_URL: url, WORKBENCH_TURN: token },
-        signal,
-        timeout: 120_000,
-        maxBuffer: 512 * 1024,
-        killSignal: 'SIGKILL'
-      }, (error, stdout) => {
-        if (error) reject(error)
-        else resolveReply(stdout.trim())
-      })
-      child.stdin?.on('error', reject)
-      child.stdin?.end(prompt)
-    })
+    const reply = await promptPi(executable, [
+      '--session', sessionPath, '--no-approve', '--no-extensions',
+      ...(imageOnly || context?.interrupt.aborted ? ['--no-tools'] : [
+        '--extension', 'builtin:mcp',
+        '--extension', resolve('channels/pi-workbench.mjs'),
+        '--tools', 'mcp__cindypivot_workbench__*'
+      ]),
+      '--no-context-files', '--no-skills', '--no-prompt-templates',
+      '--append-system-prompt', systemPrompt
+    ], { ...process.env, WORKBENCH_MCP_URL: url, WORKBENCH_TURN: token },
+    { message: prompt, images: inputImages }, signal, context?.interrupt)
+    if (context?.interrupt.aborted) return null
     if (imageOnly && reply) return '收到'
-    return reply || 'Pi 没有返回回复。'
+    return mediaTurn.timelineReply || reply || 'Pi 没有返回回复。'
   } catch (error) {
     signal.throwIfAborted()
-    // Treat an interrupted agent turn as final: a write tool may already have run.
-    const code = error instanceof Error && 'code' in error ? error.code : undefined
-    console.warn('[pi] 消息处理失败', code ?? '调用未完成')
+    if (mediaTurn?.timelineReply) return mediaTurn.timelineReply
+    console.warn('[pi] 消息处理失败', error instanceof Error ? error.name : '')
     return 'Pi 未能完成这条消息。如果请求涉及写入，请先在工作台确认结果。'
   } finally {
+    if (mediaTurn?.timelineReply && context) {
+      context.files = []
+      context.missingVoice = false
+    }
     mediaTurn?.close()
-    if (directory) await rm(directory, { recursive: true, force: true })
   }
 }

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, lte, notInArray, or, sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
-import { timelineFiles, type ChannelFile } from '../../../../channels/attachments'
+import { confirmTimelineSave, timelineFiles, type ChannelFile } from '../../../../channels/attachments'
 import * as feedSchema from '../db/schema'
 import { feedAttachmentBlobs, feedAttachments, feedPosts, type FeedAttachmentKind } from '../db/schema'
 import {
@@ -283,6 +283,10 @@ export default defineNitroPlugin(() => {
           }
           return insertedAtts
         })
+
+        if (typeof token === 'string' && media) {
+          confirmTimelineSave(token, media.missingVoice)
+        }
 
         return {
           content: [{

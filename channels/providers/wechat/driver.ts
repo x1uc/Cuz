@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { renderSVG } from 'uqr'
 import { z } from 'zod'
 import type { ChannelMeta, ChannelStatus } from '../../../shared/channels'
@@ -36,6 +37,8 @@ const wechatActionSchema = z.discriminatedUnion('action', [
 
 export function createWechatChannel(account: WechatAccount, client = createIlinkClient()): MessageChannel {
   let pollTimeout = 40_000
+  // This channel accepts a single owner's private chat. Finish the old cancel before starting again.
+  let typing = Promise.resolve()
 
   return {
     id: WECHAT_CHANNEL_ID,
@@ -68,6 +71,24 @@ export function createWechatChannel(account: WechatAccount, client = createIlink
       return { cursor: batch.get_updates_buf ?? cursor, messages }
     },
     resolveMedia: client.resolveMedia,
+    showTyping({ senderId, replyContext }, signal) {
+      typing = typing.then(async () => {
+        if (signal.aborted) return
+        const ticket = await client.getTypingTicket(account, senderId, replyContext, signal)
+        if (!ticket || signal.aborted) return
+        try {
+          while (!signal.aborted) {
+            await client.sendTyping(account, senderId, ticket, true)
+            await sleep(5000, undefined, { signal })
+          }
+        } finally {
+          await client.sendTyping(account, senderId, ticket, false)
+        }
+      }).catch(() => {
+        // Typing is best-effort, including when the client has no typing ticket.
+      })
+      return typing
+    },
     async reply(message, text, clientId, signal) {
       await client.sendText(account, message.senderId, message.replyContext, text, clientId, signal)
     }

@@ -167,3 +167,95 @@ test('Timeline can reuse a previous attachment only from a live turn of the same
     other.close()
   }
 })
+
+test('Timeline confirmations are scoped to the successful turn and flag missing audio', async () => {
+  const { openMediaTurn, confirmTimelineSave } = await import('./attachments')
+  const saved = openMediaTurn('chat', [])
+  const failed = openMediaTurn('chat', [])
+  const partial = openMediaTurn('chat', [], true)
+  try {
+    confirmTimelineSave(saved.token, false)
+    confirmTimelineSave(partial.token, true)
+    expect(saved.timelineReply).toBe('已保存到 Timeline。')
+    expect(failed.timelineReply).toBeUndefined()
+    expect(partial.timelineReply).toContain('未能附上原音')
+  } finally {
+    saved.close()
+    failed.close()
+    partial.close()
+  }
+})
+
+test('a new message interrupts only its own chat, ignoring replays and stale replies', async () => {
+  const { runChannel } = await import('./worker')
+  const previous = process.env.DATABASE_URL
+  process.env.DATABASE_URL = 'file::memory:'
+  resetSqliteClient()
+  const controller = new AbortController()
+  const started = Promise.withResolvers<void>()
+  const otherReplied = Promise.withResolvers<void>()
+  const replies: string[] = []
+  const handled: string[] = []
+  const row = (conversationId: string, text: string) => ({
+    conversationId, externalId: text, senderId: 'me', receivedAt: Date.now(), text, replyContext: text
+  })
+  try {
+    await runChannel({
+      id: 'test', accountId: 'test',
+      async receive(cursor, signal) {
+        if (!cursor) return { cursor: '1', messages: [row('a', 'first')] }
+        if (cursor === '1') {
+          await started.promise
+          return { cursor: '2', messages: [row('a', 'first'), row('b', 'other')] }
+        }
+        if (cursor === '2') {
+          await otherReplied.promise
+          return { cursor: '3', messages: [row('a', 'last')] }
+        }
+        return new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+      },
+      async reply(message, text) {
+        replies.push(text)
+        if (message.conversationId === 'b') otherReplied.resolve()
+        if (text === 'last') setTimeout(() => controller.abort(), 10)
+      }
+    }, async (message, signal, context) => {
+      handled.push(message.text)
+      if (message.text === 'first') {
+        started.resolve()
+        await new Promise<void>(resolve => AbortSignal.any([signal, context!.interrupt]).addEventListener('abort', () => resolve()))
+        handled.push('interrupted')
+      }
+      return message.text
+    }, AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]))
+    expect(handled).toEqual(['first', 'other', 'interrupted', 'last'])
+    expect(replies).toEqual(['other', 'last'])
+  } finally {
+    resetSqliteClient()
+    if (previous === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = previous
+  }
+})
+
+test('interrupted turns share originals but historical media IDs stay scoped to one message', async () => {
+  const { openMediaTurn, timelineFiles, acceptsToolCall } = await import('./attachments')
+  const controller = new AbortController()
+  const pending = { files: [], missingVoice: false, interrupt: controller.signal }
+  const [a, b] = ['1.png', '2.png'].map(filename => ({ filename, data: Buffer.from(filename) }))
+  const first = openMediaTurn('photos', [a!], false, pending)
+  expect(acceptsToolCall(first.token)).toBe(true)
+  controller.abort()
+  expect(acceptsToolCall(first.token)).toBe(false)
+  first.close()
+  pending.interrupt = new AbortController().signal
+  const second = openMediaTurn('photos', [b!], false, pending)
+  second.close()
+  const save = openMediaTurn('photos', [], false, pending)
+  expect(timelineFiles(save.token)?.files).toEqual([a, b])
+  expect(timelineFiles(save.token, second.mediaId)?.files).toEqual([a, b])
+  save.close()
+  const later = openMediaTurn('photos', [])
+  expect(timelineFiles(later.token)?.files).toEqual([])
+  expect(timelineFiles(later.token, second.mediaId)?.files).toEqual([b])
+  later.close()
+})

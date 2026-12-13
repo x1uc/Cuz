@@ -1,3 +1,4 @@
+import { acceptsToolCall } from '../../channels/attachments'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 
 export default defineEventHandler(async (event) => {
@@ -18,6 +19,11 @@ export default defineEventHandler(async (event) => {
       plugins: listRegisteredMcpPlugins(),
       hint: 'Send MCP JSON-RPC requests via POST /api/mcp'
     }
+  }
+
+  const token = getHeader(event, 'x-workbench-turn')
+  if (token && !acceptsToolCall(token)) {
+    throw createError({ statusCode: 409, statusMessage: 'Pi turn interrupted' })
   }
 
   const server = createWorkbenchMcpServer()

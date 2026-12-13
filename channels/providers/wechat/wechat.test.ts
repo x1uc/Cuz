@@ -73,6 +73,7 @@ test('stores cursor and large message IDs, resumes an unsent reply, ignores repl
 
   const firstClient = createIlinkClient(async (url, init) => {
     if (url.pathname.endsWith('/getupdates')) return replay.clone()
+    if (url.pathname.endsWith('/getconfig')) return new Response(null, { status: 503 })
     sentId = JSON.parse(String(init.body)).msg.client_id
     firstRun.abort()
     throw new Error('Simulated interruption before successful send')
@@ -246,7 +247,7 @@ test('stores cursor and large message IDs, resumes an unsent reply, ignores repl
   }
 })
 
-test('wechat resolves owner images and voice transcripts through the queue once', async () => {
+test('wechat resolves owner images and voice transcripts once and replies only to the latest message', async () => {
   const previousDb = process.env.DATABASE_URL
   process.env.DATABASE_URL = 'file::memory:'
   resetSqliteClient()
@@ -260,19 +261,31 @@ test('wechat resolves owner images and voice transcripts through the queue once'
   const voice = { type: 3, voice_item: { text: '今天有什么任务' } }
   const msg = { message_id: '1', message_type: 1, from_user_id: 'owner', item_list: [image] }
   const controller = new AbortController()
+  const typing: number[] = []
   let downloads = 0
+  let replies = 0
   const received: string[] = []
   const client = createIlinkClient(async (url, init) => {
     if (url.pathname.endsWith('/getupdates')) {
-      if (JSON.parse(String(init.body)).get_updates_buf) controller.abort()
+      if (JSON.parse(String(init.body)).get_updates_buf) {
+        return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
       return Response.json({ get_updates_buf: 'next', msgs: [
         msg, msg, { ...msg, message_id: '2', item_list: [voice] },
         { ...msg, message_id: '3', from_user_id: 'stranger' }
       ] })
     }
+    if (url.pathname.endsWith('/getconfig')) return Response.json({ typing_ticket: 'ticket' })
+    if (url.pathname.endsWith('/sendtyping')) typing.push(JSON.parse(String(init.body)).status)
     if (url.pathname.endsWith('/download')) {
       downloads++
       return new Response(encrypted)
+    }
+    if (url.pathname.endsWith('/sendmessage')) {
+      replies++
+      setTimeout(() => controller.abort(), 20)
     }
     return Response.json({ ret: 0 })
   })
@@ -282,7 +295,9 @@ test('wechat resolves owner images and voice transcripts through the queue once'
       return '收到'
     }, AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]))
     expect(received).toEqual(['sample image', '今天有什么任务'])
+    expect(typing).toEqual([1, 2])
     expect(downloads).toBe(1)
+    expect(replies).toBe(1)
     const { rows } = await getSqliteClient().execute('SELECT media_json FROM channel_messages')
     expect(rows.map(row => row.media_json)).toEqual([null, null])
   } finally {
@@ -291,3 +306,26 @@ test('wechat resolves owner images and voice transcripts through the queue once'
     else process.env.DATABASE_URL = previousDb
   }
 })
+
+test('typing uses the reply context, refreshes and cancels with the same ticket', async () => {
+  const controller = new AbortController()
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = []
+  const client = createIlinkClient(async (url, init) => {
+    calls.push({ path: url.pathname, body: JSON.parse(String(init.body)) })
+    if (calls.length === 3) controller.abort()
+    return Response.json({ ret: 0, typing_ticket: 'ticket' })
+  })
+  const channel = createWechatChannel({
+    accountId: 'bot', ownerId: 'owner', token: 'token', origin: 'https://ilinkai.weixin.qq.com'
+  }, client)
+  await channel.showTyping!({
+    senderId: 'owner', conversationId: 'owner', externalId: '1', text: 'hi',
+    replyContext: 'context', receivedAt: Date.now()
+  }, AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]))
+  expect(calls[0]).toMatchObject({
+    path: '/ilink/bot/getconfig', body: { ilink_user_id: 'owner', context_token: 'context' }
+  })
+  expect(calls.slice(1)).toMatchObject([1, 1, 2].map(status => ({
+    path: '/ilink/bot/sendtyping', body: { ilink_user_id: 'owner', typing_ticket: 'ticket', status }
+  })))
+}, 8000)

@@ -1,3 +1,4 @@
+import type { ChannelFile } from './attachments'
 import type { ChannelMeta, ChannelStatus } from '../shared/channels'
 
 export interface VoiceRecording {
@@ -30,13 +31,21 @@ export interface MessageChannel {
     cursor: string
     messages: ChannelMessage[]
   }>
+  showTyping?(message: ChannelMessage, signal: AbortSignal): Promise<void>
   resolveMedia?(items: unknown[], signal: AbortSignal): Promise<{ images: Buffer[]; transcripts: string[]; recordings: VoiceRecording[]; missingVoice: boolean }>
   reply(message: ChannelMessage, text: string, clientId: string, signal: AbortSignal): Promise<void>
 }
 
+export interface ReplyContext {
+  files: ChannelFile[]
+  missingVoice: boolean
+  interrupt: AbortSignal
+}
+
 export type MessageHandler = (
   message: IncomingMessage & { channelId: string; accountId: string },
-  signal: AbortSignal
+  signal: AbortSignal,
+  context?: ReplyContext
 ) => string | null | Promise<string | null>
 
 export class ChannelNeedsBinding extends Error {}

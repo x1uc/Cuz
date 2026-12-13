@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { ReplyContext } from './types'
 
 export interface ChannelFile {
   filename: string
@@ -11,6 +12,8 @@ interface MediaContext {
   session: string
   files: ChannelFile[]
   missingVoice: boolean
+  interrupt?: AbortSignal
+  timelineReply?: string
 }
 
 const active = new Map<string, MediaContext>()
@@ -18,18 +21,42 @@ const recent = new Map<string, MediaContext>()
 
 // Only the current Pi process gets a live request token. A remembered ID
 // alone cannot retrieve another conversation's files.
-export function openMediaTurn(session: string, files: ChannelFile[], missingVoice = false) {
+export function openMediaTurn(session: string, files: ChannelFile[], missingVoice = false, pending?: ReplyContext) {
   const token = randomUUID()
-  const context = { session, files, missingVoice }
+  const context: MediaContext = {
+    session, files: pending ? [...pending.files, ...files] : files,
+    missingVoice: missingVoice || !!pending?.missingVoice,
+    interrupt: pending?.interrupt
+  }
+  if (pending) {
+    pending.files = context.files
+    pending.missingVoice = context.missingVoice
+  }
   active.set(token, context)
   let mediaId: string | undefined
   if (files.length) {
     const id = randomUUID()
     mediaId = id
-    recent.set(id, context)
+    recent.set(id, { session, files, missingVoice })
     setTimeout(() => recent.delete(id), 30 * 60_000).unref()
   }
-  return { token, mediaId, close: () => active.delete(token) }
+  return {
+    token,
+    mediaId,
+    get timelineReply() { return context.timelineReply },
+    close: () => active.delete(token)
+  }
+}
+
+export function confirmTimelineSave(token: string, missingVoice: boolean) {
+  const turn = active.get(token)
+  if (!turn) return
+  turn.timelineReply = missingVoice ? '已保存到 Timeline，但未能附上原音。' : '已保存到 Timeline。'
+}
+
+export function acceptsToolCall(token: string) {
+  const turn = active.get(token)
+  return !!turn && !turn.interrupt?.aborted
 }
 
 export function timelineFiles(token: string | undefined, mediaId?: string) {
@@ -40,7 +67,7 @@ export function timelineFiles(token: string | undefined, mediaId?: string) {
   if (!turn || !previous || previous.session !== turn.session) {
     throw new Error('该附件已过期或不属于本次会话，请重新发送。')
   }
-  if (previous === turn) return turn
+  if (previous.files.every(file => turn.files.includes(file))) return turn
   return {
     files: [...previous.files, ...turn.files],
     missingVoice: previous.missingVoice || turn.missingVoice
