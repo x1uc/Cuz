@@ -364,3 +364,183 @@ test('attachReplyImage handles imageOnly, image-failure text fallback, and image
     else process.env.DATABASE_URL = previous
   }
 })
+
+test('promptWithSession extracts valid assistant text, drains in-flight tools before aborting, and enforces timeout', async () => {
+  const { promptWithSession } = await import('./pi')
+
+  // 1. Extracts trimmed text and ignores assistant messages with stopReason === 'error'
+  {
+    const controller = new AbortController()
+    const reply = await promptWithSession(
+      {
+        subscribe(listener) {
+          queueMicrotask(() => {
+            listener({ type: 'message_end', message: { role: 'user', content: [], timestamp: 1 } } as never)
+            listener({
+              type: 'message_end',
+              message: {
+                role: 'assistant',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: '  正常回复  ' }]
+              }
+            } as never)
+            listener({
+              type: 'message_end',
+              message: {
+                role: 'assistant',
+                stopReason: 'error',
+                content: [{ type: 'text', text: '错误输出' }]
+              }
+            } as never)
+            listener({ type: 'agent_settled', aborted: false })
+          })
+          return () => {}
+        },
+        async prompt() {},
+        async abort() {}
+      },
+      { message: 'hello', images: [] },
+      controller.signal
+    )
+    expect(reply).toBe('正常回复')
+  }
+
+  // 2. Delays abort until both user message persistence and in-flight toolResult complete, then calls abort once
+  {
+    const signalController = new AbortController()
+    const interruptController = new AbortController()
+    let listener: ((event: never) => void) | undefined
+    let abortCount = 0
+    let resolvePrompt: (() => void) | undefined
+
+    const run = promptWithSession(
+      {
+        subscribe(fn) {
+          listener = fn as (event: never) => void
+          return () => {
+            listener = undefined
+          }
+        },
+        prompt() {
+          return new Promise<void>((resolve) => {
+            resolvePrompt = resolve
+          })
+        },
+        async abort() {
+          abortCount++
+          listener?.({ type: 'agent_settled', aborted: true } as never)
+          resolvePrompt?.()
+        }
+      },
+      { message: 'work', images: [] },
+      signalController.signal,
+      interruptController.signal
+    )
+
+    // Tool starts before user message_end; interrupt arrives mid-tool -> must not abort yet
+    listener?.({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'test', args: {} } as never)
+    interruptController.abort()
+    expect(abortCount).toBe(0)
+
+    // User message persists while tool t1 is still running -> still must not abort
+    listener?.({ type: 'message_end', message: { role: 'user', content: [], timestamp: 1 } } as never)
+    expect(abortCount).toBe(0)
+
+    // Tool t1 finishes -> now abort fires once
+    listener?.({
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 't1', toolName: 'test', content: [], isError: false, timestamp: 2 }
+    } as never)
+    await run
+    expect(abortCount).toBe(1)
+  }
+
+  // 3. Rejects with Pi timeout and aborts session when timeoutMs expires
+  {
+    const controller = new AbortController()
+    let abortCount = 0
+    await expect(
+      promptWithSession(
+        {
+          subscribe() {
+            return () => {}
+          },
+          prompt() {
+            return new Promise<void>(() => {})
+          },
+          async abort() {
+            abortCount++
+          }
+        },
+        { message: 'slow', images: [] },
+        controller.signal,
+        undefined,
+        20
+      )
+    ).rejects.toThrow('Pi timeout')
+    expect(abortCount).toBe(1)
+  }
+})
+
+test('Cuz runs with an empty home, calls MCP and switches models in the same session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuz-agent-'))
+  const models: string[] = []
+  const auth: string[] = []
+  const calls: string[] = []
+  let hasHistory = false
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      if (request.method !== "POST") return new Response(null, {status:405})
+      const body = await request.json()
+      if (new URL(request.url).pathname === '/mcp') {
+        if (!request.headers.get('x-workbench-turn')) return new Response(null, { status: 403 })
+        if (body.id == null) return new Response(null, { status: 202 })
+        const result = body.method === 'initialize'
+          ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }
+          : body.method === 'tools/list'
+            ? { tools: [{ name: 'ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }] }
+            : { content: [{ type: 'text', text: 'pong' }] }
+        if (body.method === 'tools/call') calls.push(body.params.name)
+        return Response.json({ jsonrpc: '2.0', id: body.id, result })
+      }
+      models.push(body.model)
+      auth.push(request.headers.get('authorization') ?? '')
+      const tool = body.tools?.find((entry: any) => entry.function.name.endsWith('__ping'))
+      const useTool = models.length === 1 && tool
+      if (body.model === 'second') hasHistory = JSON.stringify(body.messages).includes('first-turn')
+      const delta = useTool
+        ? { tool_calls: [{ index: 0, id: 'call_ping', type: 'function', function: { name: tool.function.name, arguments: '{}' } }] }
+        : { content: 'ok' }
+      const chunk = { id: 'test', object: 'chat.completion.chunk', model: body.model, created: 1,
+        choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: useTool ? 'tool_calls' : 'stop' }] }
+      return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+  })
+  try {
+    const child = Bun.spawn([process.execPath, '-e', `
+      import { handlePiMessage } from ${JSON.stringify(join(import.meta.dir, 'pi.ts'))}
+      for (const model of ['first', 'second']) {
+        process.env.CUZ_AI_MODEL = model
+        const reply = await handlePiMessage({
+          channelId: 'wechat', accountId: 'bot', conversationId: 'test', text: model + '-turn'
+        }, AbortSignal.timeout(5000))
+        if (reply !== 'ok') throw new Error(reply)
+      }
+    `], {
+      cwd: dir, env: {
+        HOME: dir, PATH: '', CUZ_AI_API_KEY: 'test-key', CUZ_AI_BASE_URL: server.url.href + 'v1',
+        WORKBENCH_MCP_URL: server.url.href + 'mcp'
+      }, stderr: 'inherit'
+    })
+    expect(await child.exited).toBe(0)
+    expect(calls).toEqual(['ping'])
+    expect(models).toEqual(['first', 'first', 'second'])
+    expect(auth).toEqual(Array(3).fill('Bearer test-key'))
+    expect(hasHistory).toBe(true)
+    expect(await Bun.file(join(dir, '.pi/agent/mcp-auth.json')).exists()).toBe(false)
+  } finally {
+    server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 15000)

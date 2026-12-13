@@ -16,7 +16,17 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   devtools: { enabled: true },
   extends: discoverToolLayers(),
-  nitro: { externals: { traceInclude: [resolve('node_modules/silk-wasm/lib/silk.wasm')] } },
+  nitro: {
+    externals: {
+      traceInclude: [
+        resolve('node_modules/silk-wasm/lib/silk.wasm'),
+        // libsql loads the platform binding with a computed require().
+        ...readdirSync(resolve('node_modules/@libsql'))
+          .map(name => resolve('node_modules/@libsql', name, 'index.node'))
+          .filter(file => existsSync(file))
+      ]
+    }
+  },
   css: ['~/assets/css/workbench.css'],
   app: {
     head: {
