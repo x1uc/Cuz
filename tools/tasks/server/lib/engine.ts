@@ -424,22 +424,16 @@ export async function updateTemplate(
 }
 
 export async function deleteTemplate(db: TasksDb, id: string): Promise<boolean> {
-  const existing = await db.select().from(tasksTemplates).where(eq(tasksTemplates.id, id)).limit(1)
-  if (!existing[0]) return false
+  return await db.transaction(async (tx) => {
+    const existing = await tx
+      .select({ id: tasksTemplates.id })
+      .from(tasksTemplates)
+      .where(eq(tasksTemplates.id, id))
+      .limit(1)
+    if (!existing[0]) return false
 
-  const today = getTodayDateStr()
-  // Clean up today's untouched pending instance before deleting template (completed history stays preserved via ON DELETE SET NULL)
-  await db
-    .delete(tasksItems)
-    .where(
-      and(
-        eq(tasksItems.templateId, id),
-        eq(tasksItems.taskDate, today),
-        eq(tasksItems.status, 'pending'),
-        isNull(tasksItems.remindedAt)
-      )
-    )
-
-  await db.delete(tasksTemplates).where(eq(tasksTemplates.id, id))
-  return true
+    await tx.delete(tasksItems).where(eq(tasksItems.templateId, id))
+    await tx.delete(tasksTemplates).where(eq(tasksTemplates.id, id))
+    return true
+  })
 }

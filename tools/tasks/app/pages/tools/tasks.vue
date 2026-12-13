@@ -730,8 +730,8 @@ const triggerReminderTest = async () => {
               <button
                 type="button"
                 class="tk-icon-btn is-danger"
-                title="删除模板"
-                aria-label="删除模板"
+                title="删除模板及全部关联任务"
+                aria-label="删除模板及全部关联任务"
                 @click="removeTemplate(tpl)"
               >
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">

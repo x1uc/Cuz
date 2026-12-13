@@ -29,7 +29,7 @@ export const tasksItems = sqliteTable(
     /** Local date in YYYY-MM-DD, e.g. "2026-11-30" */
     taskDate: text('task_date').notNull(),
     /** Non-null when materialized from a weekly template; null for ad-hoc tasks */
-    templateId: text('template_id').references(() => tasksTemplates.id, { onDelete: 'set null' }),
+    templateId: text('template_id').references(() => tasksTemplates.id, { onDelete: 'cascade' }),
     title: text('title').notNull(),
     notes: text('notes'),
     /** Local time in HH:mm (24h) */
