@@ -730,6 +730,7 @@ onBeforeUnmount(() => {
                 <div v-for="aud in getAudios(post)" :key="aud.id" class="xf-media-box xf-audio-box">
                   <div class="xf-audio-meta">
                     <span class="xf-audio-name">{{ aud.originalName }}</span>
+                    <a :href="aud.downloadUrl" download @click.stop>下载原音</a>
                     <span class="xf-audio-size">{{ formatFileSize(aud.sizeBytes) }}</span>
                   </div>
                   <audio :src="aud.url" controls preload="metadata" class="xf-audio-el" />

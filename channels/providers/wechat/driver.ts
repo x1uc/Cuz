@@ -14,6 +14,7 @@ import {
 import { runChannel } from '../../worker'
 import { bindWechat } from './binding'
 import { accountSchema, createIlinkClient, type IlinkClient, type WechatAccount } from './ilink'
+import { parseItems } from './media'
 
 const WECHAT_CHANNEL_ID = 'wechat'
 
@@ -26,7 +27,6 @@ const incoming = z.object({
   context_token: z.string().optional(),
   item_list: z.array(z.unknown())
 })
-const textItem = z.object({ type: z.literal(1), text_item: z.object({ text: z.string() }) })
 
 const wechatActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('bind') }),
@@ -53,12 +53,10 @@ export function createWechatChannel(account: WechatAccount, client = createIlink
         const parsed = incoming.safeParse(raw)
         if (!parsed.success || parsed.data.group_id || parsed.data.from_user_id !== account.ownerId) return []
         const message = parsed.data
-        const text = message.item_list.flatMap(item => {
-          const parsedItem = textItem.safeParse(item)
-          return parsedItem.success ? [parsedItem.data.text_item.text] : []
-        }).join('\n')
-        if (!text.trim()) return []
+        const { text, media } = parseItems(message.item_list)
+        if (!text.trim() && !media) return []
         return [{
+          media,
           externalId: message.message_id,
           conversationId: message.from_user_id,
           senderId: message.from_user_id,
@@ -69,6 +67,7 @@ export function createWechatChannel(account: WechatAccount, client = createIlink
       })
       return { cursor: batch.get_updates_buf ?? cursor, messages }
     },
+    resolveMedia: client.resolveMedia,
     async reply(message, text, clientId, signal) {
       await client.sendText(account, message.senderId, message.replyContext, text, clientId, signal)
     }

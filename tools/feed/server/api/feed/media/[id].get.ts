@@ -37,6 +37,17 @@ export default defineEventHandler(async (event) => {
 
   const query = getQuery(event)
   const forceDownload = query.download === '1' || query.download === 'true'
+  if (forceDownload && meta.kind === 'audio') {
+    const [original] = await db.select({
+      data: feedAttachmentBlobs.originalData,
+      filename: feedAttachmentBlobs.originalFilename
+    }).from(feedAttachmentBlobs).where(eq(feedAttachmentBlobs.attachmentId, id))
+    if (original?.data && original.filename) {
+      setHeader(event, 'Content-Type', 'application/octet-stream')
+      setHeader(event, 'Content-Disposition', encodeContentDisposition('attachment', original.filename))
+      return toBuffer(original.data)
+    }
+  }
   const canInline = meta.kind === 'image'
     || meta.kind === 'video'
     || meta.kind === 'audio'

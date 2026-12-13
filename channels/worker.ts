@@ -19,15 +19,35 @@ export async function runChannel(
         const { channelId, accountId, conversationId, externalId, senderId, text, receivedAt } = pending
         let reply = pending.replyText
         if (reply === null) {
-          // A handler may write through MCP before returning its reply.
-          await store.saveReply(pending.id, '消息处理在回复前中断。如果请求涉及写入，请先在工作台确认结果。')
-          reply = await handleMessage({ channelId, accountId, conversationId, externalId, senderId, text, receivedAt }, signal)
-          if (reply !== null) await store.saveReply(pending.id, reply)
+          let attachments
+          if (pending.media) {
+            try {
+              if (!channel.resolveMedia) throw new Error('渠道无法解析附件')
+              attachments = await channel.resolveMedia(pending.media, signal)
+            } catch (error) {
+              signal.throwIfAborted()
+              logger.warn(`[${channel.id}] 附件处理失败`, error instanceof Error ? error.name : '')
+              reply = '图片或语音解析失败，请重新发送，或改用文字。'
+              await store.saveReply(pending.id, reply)
+            }
+          }
+          if (reply === null) {
+            // A handler may write through MCP before returning its reply.
+            await store.saveReply(pending.id, '消息处理在回复前中断。如果请求涉及写入，请先在工作台确认结果。')
+            reply = await handleMessage({
+              channelId, accountId, conversationId, externalId, senderId, receivedAt,
+              text: [text, ...(attachments?.transcripts ?? [])].filter(Boolean).join('\n'),
+              images: attachments?.images,
+              recordings: attachments?.recordings,
+              missingVoice: attachments?.missingVoice
+            }, signal)
+            if (reply !== null) await store.saveReply(pending.id, reply)
+          }
         }
         if (reply !== null) {
           const key = JSON.stringify([channelId, accountId, conversationId, externalId])
           const clientId = `cindypivot-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
-          await channel.reply(pending, reply, clientId, signal)
+          await channel.reply({ ...pending, media: undefined }, reply, clientId, signal)
         }
         await store.complete(pending.id, reply)
       } else {

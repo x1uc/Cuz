@@ -1,4 +1,4 @@
-import { createDecipheriv } from 'node:crypto'
+import { createCipheriv, createDecipheriv } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -243,5 +243,51 @@ test('stores cursor and large message IDs, resumes an unsent reply, ignores repl
     if (previousDb === undefined) delete process.env.DATABASE_URL
     else process.env.DATABASE_URL = previousDb
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('wechat resolves owner images and voice transcripts through the queue once', async () => {
+  const previousDb = process.env.DATABASE_URL
+  process.env.DATABASE_URL = 'file::memory:'
+  resetSqliteClient()
+  const account = { accountId: 'bot', ownerId: 'owner', token: 'token', origin: 'https://ilinkai.weixin.qq.com' }
+  const key = Buffer.alloc(16, 42)
+  const cipher = createCipheriv('aes-128-ecb', key, null)
+  const encrypted = Buffer.concat([cipher.update('sample image'), cipher.final()])
+  const image = { type: 2, image_item: {
+    media: { encrypt_query_param: 'download', aes_key: Buffer.from(key.toString('hex')).toString('base64') }
+  } }
+  const voice = { type: 3, voice_item: { text: '今天有什么任务' } }
+  const msg = { message_id: '1', message_type: 1, from_user_id: 'owner', item_list: [image] }
+  const controller = new AbortController()
+  let downloads = 0
+  const received: string[] = []
+  const client = createIlinkClient(async (url, init) => {
+    if (url.pathname.endsWith('/getupdates')) {
+      if (JSON.parse(String(init.body)).get_updates_buf) controller.abort()
+      return Response.json({ get_updates_buf: 'next', msgs: [
+        msg, msg, { ...msg, message_id: '2', item_list: [voice] },
+        { ...msg, message_id: '3', from_user_id: 'stranger' }
+      ] })
+    }
+    if (url.pathname.endsWith('/download')) {
+      downloads++
+      return new Response(encrypted)
+    }
+    return Response.json({ ret: 0 })
+  })
+  try {
+    await runChannel(createWechatChannel(account, client), message => {
+      received.push(message.images?.[0]?.toString() ?? message.text)
+      return '收到'
+    }, AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]))
+    expect(received).toEqual(['sample image', '今天有什么任务'])
+    expect(downloads).toBe(1)
+    const { rows } = await getSqliteClient().execute('SELECT media_json FROM channel_messages')
+    expect(rows.map(row => row.media_json)).toEqual([null, null])
+  } finally {
+    resetSqliteClient()
+    if (previousDb === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = previousDb
   }
 })

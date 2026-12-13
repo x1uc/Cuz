@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, lte, notInArray, or, sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
+import { timelineFiles, type ChannelFile } from '../../../../channels/attachments'
 import * as feedSchema from '../db/schema'
 import { feedAttachmentBlobs, feedAttachments, feedPosts, type FeedAttachmentKind } from '../db/schema'
 import {
@@ -69,6 +70,7 @@ export default defineNitroPlugin(() => {
         title: '发布时间线博文',
         description: '将用户发来的文字与多媒体/文档（或从 Twitter 等外部平台收藏的帖子）合并发布为一条个人时间线博文。务必原封不动保留原始文本内容，不要改写或润色原文；收藏外部帖子时可附带原发帖人头像、昵称、handle 和原帖链接；AI 自己的评价请写入 aiInsight 字段。',
         inputSchema: {
+          mediaId: z.string().uuid().optional().describe('仅在保存之前微信消息的附件时传入那条消息的工作台附件编号。本次消息附件自动附加。'),
           content: z.string().optional().describe('原始正文文本（不要改写、润色或总结原文；与 attachments 至少填一项）'),
           source: z.string().optional().describe('来源渠道，如 twitter / telegram / mcp（默认 mcp）'),
           sourceRef: z.string().optional().describe('外部消息或原帖唯一 ID，用于幂等去重'),
@@ -93,13 +95,15 @@ export default defineNitroPlugin(() => {
           ).optional().describe('可选附件列表（图片/视频/音频/PDF/Word/Excel）')
         }
       },
-      async (args) => {
+      async (args, extra) => {
+        const token = extra.requestInfo?.headers['x-workbench-turn']
+        const media = timelineFiles(typeof token === 'string' ? token : undefined, args.mediaId)
         await ensureSqlitePragmas()
         const db = useSqliteDb(feedSchema)
 
         const content = (args.content ?? '').trim()
         const rawAttachments = args.attachments ?? []
-        if (!content && rawAttachments.length === 0) {
+        if (!content && rawAttachments.length === 0 && !media?.files.length) {
           return {
             isError: true,
             content: [{ type: 'text', text: 'content 和 attachments 不能同时为空。' }]
@@ -134,7 +138,21 @@ export default defineNitroPlugin(() => {
           data: Buffer | null
           externalUrl: string | null
           transcript: string | null
+          original?: ChannelFile['original']
         }> = []
+        for (const file of media?.files ?? []) {
+          if (file.data.length > MAX_FILE_BYTES || (file.original?.data.length ?? 0) > MAX_FILE_BYTES) {
+            throw new Error('消息附件超出大小限制。')
+          }
+          resolvedFiles.push({
+            filename: file.filename,
+            mimeType: resolveFeedMimeType(file.filename),
+            data: file.data,
+            externalUrl: null,
+            transcript: file.transcript ?? null,
+            original: file.original
+          })
+        }
 
         for (const item of rawAttachments) {
           let data: Buffer | null = null
@@ -228,43 +246,48 @@ export default defineNitroPlugin(() => {
           updatedAt: now
         }
 
-        await db.insert(feedPosts).values(createdPost)
+        const insertedAtts = await db.transaction(async tx => {
+          await tx.insert(feedPosts).values(createdPost)
 
-        const insertedAtts = []
-        for (let i = 0; i < resolvedFiles.length; i += 1) {
-          const f = resolvedFiles[i]!
-          const attId = generateFeedId('att')
-          const attRow = {
-            id: attId,
-            postId,
-            kind: classifyFeedAttachmentKind(f.mimeType, f.filename),
-            storageDriver: f.data ? ('sqlite' as const) : ('url' as const),
-            storageKey: f.data ? null : f.externalUrl,
-            originalName: f.filename,
-            mimeType: f.mimeType,
-            sizeBytes: f.data ? f.data.byteLength : 0,
-            width: null,
-            height: null,
-            durationMs: null,
-            transcript: f.transcript,
-            sortOrder: i,
-            createdAt: now
+          const insertedAtts = []
+          for (let i = 0; i < resolvedFiles.length; i += 1) {
+            const f = resolvedFiles[i]!
+            const attId = generateFeedId('att')
+            const attRow = {
+              id: attId,
+              postId,
+              kind: classifyFeedAttachmentKind(f.mimeType, f.filename),
+              storageDriver: f.data ? ('sqlite' as const) : ('url' as const),
+              storageKey: f.data ? null : f.externalUrl,
+              originalName: f.filename,
+              mimeType: f.mimeType,
+              sizeBytes: f.data ? f.data.byteLength : 0,
+              width: null,
+              height: null,
+              durationMs: null,
+              transcript: f.transcript,
+              sortOrder: i,
+              createdAt: now
+            }
+            await tx.insert(feedAttachments).values(attRow)
+            if (f.data) {
+              await tx.insert(feedAttachmentBlobs).values({
+                attachmentId: attId,
+                data: f.data,
+                sha256: hashBufferSha256(f.data),
+                originalData: f.original?.data,
+                originalFilename: f.original?.filename
+              })
+            }
+            insertedAtts.push(attRow)
           }
-          await db.insert(feedAttachments).values(attRow)
-          if (f.data) {
-            await db.insert(feedAttachmentBlobs).values({
-              attachmentId: attId,
-              data: f.data,
-              sha256: hashBufferSha256(f.data)
-            })
-          }
-          insertedAtts.push(attRow)
-        }
+          return insertedAtts
+        })
 
         return {
           content: [{
             type: 'text',
-            text: JSON.stringify({ deduplicated: false, item: serializeFeedPost(createdPost, insertedAtts) }, null, 2)
+            text: JSON.stringify({ deduplicated: false, missingVoice: media?.missingVoice, item: serializeFeedPost(createdPost, insertedAtts) }, null, 2)
           }]
         }
       }

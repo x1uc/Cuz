@@ -1,6 +1,7 @@
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { isLosslessNumber, parse } from 'lossless-json'
 import { z } from 'zod'
+import { resolveMedia } from './media'
 import { ChannelNeedsBinding } from '../../types'
 
 const defaultOrigin = 'https://ilinkai.weixin.qq.com'
@@ -116,6 +117,9 @@ export function createIlinkClient(fetcher: (url: URL, init: RequestInit) => Prom
   }
 
   return {
+    resolveMedia(items: unknown[], signal: AbortSignal) {
+      return resolveMedia(items, fetcher, signal)
+    },
     getQrCode(signal: AbortSignal) {
       return request('/ilink/bot/get_bot_qrcode?bot_type=3', qrCode, {
         body: { local_token_list: [] }, signal

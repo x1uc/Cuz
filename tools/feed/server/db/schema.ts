@@ -62,6 +62,8 @@ export const feedAttachmentBlobs = sqliteTable('feed_attachment_blobs', {
     .primaryKey()
     .references(() => feedAttachments.id, { onDelete: 'cascade' }),
   data: blob('data', { mode: 'buffer' }).notNull(),
+  originalData: blob('original_data', { mode: 'buffer' }),
+  originalFilename: text('original_filename'),
   sha256: text('sha256')
 })
 

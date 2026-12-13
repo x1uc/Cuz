@@ -8,7 +8,15 @@
 
 渠道账号凭据、默认推送配置、轮询游标与消息记录统一保存在工作台 SQLite（默认 `data/app.db`）的 `channel_accounts`、`channel_settings`、`channel_cursors` 和 `channel_messages` 表中。
 
-运行工作台的用户需要安装支持内置 MCP 的 Pi，并配置默认模型及其认证。工作台优先使用 `~/.local/bin/pi`，也支持从 `PATH` 查找，或通过 `WORKBENCH_PI_EXECUTABLE` 指定。Pi 默认连接同一工作台端口上的 `/api/mcp`，可以用 `WORKBENCH_MCP_URL` 覆盖地址。每条消息启动一次 Pi，并仅启用工作台的 MCP 工具。
+运行工作台的用户需要安装支持内置 MCP 的 Pi，并配置默认模型及其认证。工作台优先使用 `~/.local/bin/pi`，也支持从 `PATH` 查找，或通过 `WORKBENCH_PI_EXECUTABLE` 指定。Pi 默认连接同一工作台端口上的 `/api/mcp`，可以用 `WORKBENCH_MCP_URL` 覆盖地址。每条消息启动一次 Pi，仅启用工作台的 MCP 工具。SQLite 按入库顺序处理消息，同一渠道、账号、私聊复用 `data/pi-sessions/` 下的 Pi 会话文件并串行执行。会话历史包含发送给模型的文字和图片，重启后继续使用。每个渠道账号应只运行一个工作台实例。
+
+### 微信图片和语音
+
+绑定用户可以私聊发送图片、微信语音或常见音频文件。图片通过临时文件交给支持图片的 Pi 模型。语音优先采用微信转写，缺少转写时使用本机 `ffmpeg` 和 `whisper-cli` 识别中文，支持最长 5 分钟的音频。每条消息最多处理 8 个附件，单个附件上限 20 MB。
+
+部署本地转写时，将 [Whisper small 量化模型](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin) 放在 `data/ggml-small-q5_1.bin`，或通过 `WORKBENCH_WHISPER_MODEL` 指定模型路径。临时文件处理后删除。服务端在内存中保留 30 分钟的原附件，方便在同一私聊中追发“把上一张图保存到 Timeline”。服务重启或缓存到期后，若需保存原件，请重发附件。
+
+明确要求发布到时间线时，当前消息的图片和录音自动随博文保存。语音可在时间线中回放、对照转写和下载原文件。微信只提供转写或录音获取失败时，仍可处理文字。
 
 ### 插件主动发送消息与扩展新平台
 

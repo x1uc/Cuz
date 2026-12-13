@@ -1,15 +1,26 @@
 import type { ChannelMeta, ChannelStatus } from '../shared/channels'
 
+export interface VoiceRecording {
+  wav: Buffer
+  original: Buffer
+  filename: string
+  transcript: string
+}
+
 export interface IncomingMessage {
   externalId: string
   conversationId: string
   senderId: string
   text: string
   receivedAt: number
+  images?: Buffer[]
+  recordings?: VoiceRecording[]
+  missingVoice?: boolean
 }
 
 export interface ChannelMessage extends IncomingMessage {
   replyContext: string
+  media?: unknown[]
 }
 
 export interface MessageChannel {
@@ -19,6 +30,7 @@ export interface MessageChannel {
     cursor: string
     messages: ChannelMessage[]
   }>
+  resolveMedia?(items: unknown[], signal: AbortSignal): Promise<{ images: Buffer[]; transcripts: string[]; recordings: VoiceRecording[]; missingVoice: boolean }>
   reply(message: ChannelMessage, text: string, clientId: string, signal: AbortSignal): Promise<void>
 }
 

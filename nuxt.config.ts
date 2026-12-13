@@ -16,6 +16,7 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   devtools: { enabled: true },
   extends: discoverToolLayers(),
+  nitro: { externals: { traceInclude: [resolve('node_modules/silk-wasm/lib/silk.wasm')] } },
   css: ['~/assets/css/workbench.css'],
   app: {
     head: {

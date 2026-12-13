@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { openMediaTurn, type ChannelFile } from './attachments'
 import type { MessageHandler } from './types'
 
 const CHANNEL_LABELS: Record<string, string> = {
@@ -14,10 +17,37 @@ const CHANNEL_LABELS: Record<string, string> = {
 const systemPrompt = [
   '你是个人工作台的消息助手。用简洁的中文回答。',
   '涉及工作台中的任务、提醒或时间线时，使用工作台 MCP 工具查询或执行用户明确要求的操作。',
+  '用户明确要求保存到 Timeline 时调用 feed_create_post。本条消息的图片和语音由工作台自动附加，附件编号由工作台提供，不要猜测文件路径。',
+  '保存之前消息的附件时，必须将对应消息的附件编号传入 mediaId。只在用户明确指定时引用历史附件。核对返回的 attachments 后再报告保存结果。',
   '工具调用失败时，说明结果未确认。'
 ].join('\n')
 
-export const handlePiMessage: MessageHandler = async ({ channelId, text }, signal) => {
+function imageExtension(image: Buffer) {
+  if (image.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'png'
+  if (image[0] === 255 && image[1] === 216 && image[2] === 255) return 'jpg'
+  if (image.toString('ascii', 0, 3) === 'GIF') return 'gif'
+  if (image.toString('ascii', 0, 4) === 'RIFF' && image.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+  return undefined
+}
+
+type PiMessage = Parameters<MessageHandler>[0]
+const queues = new Map<string, Promise<unknown>>()
+
+export const handlePiMessage: MessageHandler = async (message, signal) => {
+  const { channelId, accountId, conversationId } = message
+  const session = createHash('sha256').update(JSON.stringify([channelId, accountId, conversationId])).digest('hex')
+  const previous = queues.get(session) ?? Promise.resolve()
+  const turn = previous.catch(() => undefined).then(() => runPi(message, session, signal))
+  queues.set(session, turn)
+  try {
+    return await turn
+  } finally {
+    if (queues.get(session) === turn) queues.delete(session)
+  }
+}
+
+async function runPi(message: PiMessage, session: string, signal: AbortSignal) {
+  const { channelId, text, images = [], recordings = [] } = message
   signal.throwIfAborted()
   const userExecutable = join(homedir(), '.local', 'bin', 'pi')
   const executable = process.env.WORKBENCH_PI_EXECUTABLE || (existsSync(userExecutable) ? userExecutable : 'pi')
@@ -25,17 +55,50 @@ export const handlePiMessage: MessageHandler = async ({ channelId, text }, signa
   const url = process.env.WORKBENCH_MCP_URL || `http://127.0.0.1:${port}/api/mcp`
   const channelLabel = CHANNEL_LABELS[channelId] ?? channelId
 
+  const sessions = resolve('data/pi-sessions')
+  const sessionPath = join(sessions, session + '.jsonl')
+  let mediaTurn: ReturnType<typeof openMediaTurn> | undefined
+  let directory: string | undefined
   try {
+    await mkdir(sessions, { recursive: true, mode: 0o700 })
+    const files: string[] = []
+    const attachments: ChannelFile[] = []
+    if (images.length) {
+      directory = await mkdtemp(join(tmpdir(), 'cuz-images-'))
+      for (const image of images) {
+        const extension = imageExtension(image)
+        if (!extension) return '暂时无法读取这张图片，请发送 JPG、PNG、GIF 或 WebP 图片。'
+        const path = join(directory, `${files.length}.${extension}`)
+        await writeFile(path, image)
+        attachments.push({ filename: `image-${files.length + 1}.${extension}`, data: image })
+        files.push('@' + path)
+      }
+    }
+    for (const [index, recording] of recordings.entries()) {
+      attachments.push({
+        filename: `voice-${index + 1}.wav`,
+        data: recording.wav,
+        transcript: recording.transcript,
+        original: { data: recording.original, filename: recording.filename }
+      })
+    }
+    mediaTurn = openMediaTurn(session, attachments, message.missingVoice)
+    const { token, mediaId } = mediaTurn
+    const prompt = [
+      mediaId && `工作台附件编号 mediaId=${mediaId}（${images.length} 张图片，${recordings.length} 段录音）`,
+      message.missingVoice && '微信只提供了可用的转写，原录音不可用，请告知用户。',
+      `${channelLabel}消息正文：\n${text.trim() || '请用中文描述图片内容，提取重要文字。'}`
+    ].filter(Boolean).join('\n')
     const reply = await new Promise<string>((resolveReply, reject) => {
       const child = execFile(executable, [
-        '--print', '--no-session', '--no-approve',
+        '--print', '--session', sessionPath, '--no-approve',
         '--no-extensions', '--extension', 'builtin:mcp',
         '--extension', resolve('channels/pi-workbench.mjs'),
         '--no-context-files', '--no-skills', '--no-prompt-templates',
         '--tools', 'mcp__cindypivot_workbench__*',
-        '--append-system-prompt', systemPrompt
+        '--append-system-prompt', systemPrompt, ...files
       ], {
-        env: { ...process.env, WORKBENCH_MCP_URL: url },
+        env: { ...process.env, WORKBENCH_MCP_URL: url, WORKBENCH_TURN: token },
         signal,
         timeout: 120_000,
         maxBuffer: 512 * 1024,
@@ -45,7 +108,7 @@ export const handlePiMessage: MessageHandler = async ({ channelId, text }, signa
         else resolveReply(stdout.trim())
       })
       child.stdin?.on('error', reject)
-      child.stdin?.end(`${channelLabel}消息正文：\n${text}`)
+      child.stdin?.end(prompt)
     })
     return reply || 'Pi 没有返回回复。'
   } catch (error) {
@@ -54,5 +117,8 @@ export const handlePiMessage: MessageHandler = async ({ channelId, text }, signa
     const code = error instanceof Error && 'code' in error ? error.code : undefined
     console.warn('[pi] 消息处理失败', code ?? '调用未完成')
     return 'Pi 未能完成这条消息。如果请求涉及写入，请先在工作台确认结果。'
+  } finally {
+    mediaTurn?.close()
+    if (directory) await rm(directory, { recursive: true, force: true })
   }
 }

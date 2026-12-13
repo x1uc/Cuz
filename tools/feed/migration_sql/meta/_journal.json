@@ -15,6 +15,13 @@
       "when": 1795961148389,
       "tag": "0001_add_author_and_source_url",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797155961781,
+      "tag": "0002_audio_original",
+      "breakpoints": true
     }
   ]
 }

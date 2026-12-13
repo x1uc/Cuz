@@ -33,6 +33,7 @@ const messages = sqliteTable('channel_messages', {
   senderId: text('sender_id').notNull(),
   text: text('text').notNull(),
   receivedAt: integer('received_at').notNull(),
+  media: text('media_json', { mode: 'json' }).$type<unknown[]>(),
   replyContext: text('reply_context').notNull(),
   replyText: text('reply_text'),
   processedAt: integer('processed_at')
@@ -79,13 +80,23 @@ async function ensureChannelTables(): Promise<void> {
       id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, account_id TEXT NOT NULL,
       external_id TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL,
       text TEXT NOT NULL, received_at INTEGER NOT NULL, reply_context TEXT NOT NULL,
-      reply_text TEXT, processed_at INTEGER,
+      reply_text TEXT, processed_at INTEGER, media_json TEXT,
       UNIQUE (channel_id, account_id, conversation_id, external_id)
     )`,
     `CREATE INDEX IF NOT EXISTS channel_messages_pending
       ON channel_messages (channel_id, account_id, id) WHERE processed_at IS NULL`
   ], 'write')
 
+  const columns = await client.execute('PRAGMA table_info(channel_messages)')
+  if (!columns.rows.some(column => column.name === 'media_json')) {
+    try {
+      await client.execute('ALTER TABLE channel_messages ADD COLUMN media_json TEXT')
+    } catch (error) {
+      // A concurrent initializer may have added the column first.
+      const latest = await client.execute('PRAGMA table_info(channel_messages)')
+      if (!latest.rows.some(column => column.name === 'media_json')) throw error
+    }
+  }
   await hardenLocalDatabasePermissions(client)
   initializedClients.add(client)
 }
@@ -184,7 +195,7 @@ export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'acc
       return row
     },
     async saveReply(id: number, replyText: string) {
-      await db.update(messages).set({ replyText }).where(eq(messages.id, id))
+      await db.update(messages).set({ replyText, media: null }).where(eq(messages.id, id))
     },
     async complete(id: number, replyText: string | null) {
       await db.update(messages).set({ processedAt: Date.now(), replyText }).where(eq(messages.id, id))

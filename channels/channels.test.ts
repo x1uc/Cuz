@@ -147,3 +147,23 @@ test('ChannelManager routes default, explicit, and broadcast outbound messages a
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('Timeline can reuse a previous attachment only from a live turn of the same chat', async () => {
+  const { openMediaTurn, timelineFiles } = await import('./attachments')
+  const file = { filename: 'image.png', data: Buffer.from('image') }
+  const previous = openMediaTurn('chat', [file])
+  expect(timelineFiles(previous.token, previous.mediaId)?.files).toEqual([file])
+  previous.close()
+  expect(() => timelineFiles(previous.token)).toThrow()
+  const next = openMediaTurn('chat', [])
+  const other = openMediaTurn('another-chat', [])
+  try {
+    expect(timelineFiles(next.token)?.files).toEqual([])
+    expect(timelineFiles(next.token, previous.mediaId)?.files).toEqual([file])
+    expect(() => timelineFiles(other.token, previous.mediaId)).toThrow()
+    expect(() => timelineFiles(undefined, previous.mediaId)).toThrow()
+  } finally {
+    next.close()
+    other.close()
+  }
+})
