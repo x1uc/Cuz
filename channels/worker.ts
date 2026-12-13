@@ -90,15 +90,32 @@ export async function runChannel(
         const key = JSON.stringify([channelId, accountId, conversationId, externalId])
         const clientId = `cindypivot-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
         const result = reply
-        await retry(() => channel.reply({ ...row, media: undefined }, result, clientId, signal))
-        if (context.replyImage && channel.replyImage) {
+        const replyImage = context.replyImage
+        let imageSent = false
+
+        if (replyImage?.imageOnly && channel.replyImage) {
           try {
-            const image = await context.replyImage()
+            const image = await replyImage.render()
             await channel.replyImage({ ...row, media: undefined }, image, `${clientId}-image`, signal)
+            imageSent = true
           } catch (error) {
             if (error instanceof ChannelNeedsBinding) throw error
             signal.throwIfAborted()
-            logger.warn(`[${channel.id}] 回复图片发送失败。`, error instanceof Error ? error.message : '')
+            logger.warn(`[${channel.id}] 回复图片发送失败，已降级发送文字。`, error instanceof Error ? error.message : '')
+          }
+        }
+
+        if (!imageSent) {
+          await retry(() => channel.reply({ ...row, media: undefined }, result, clientId, signal))
+          if (replyImage && !replyImage.imageOnly && channel.replyImage) {
+            try {
+              const image = await replyImage.render()
+              await channel.replyImage({ ...row, media: undefined }, image, `${clientId}-image`, signal)
+            } catch (error) {
+              if (error instanceof ChannelNeedsBinding) throw error
+              signal.throwIfAborted()
+              logger.warn(`[${channel.id}] 回复图片发送失败。`, error instanceof Error ? error.message : '')
+            }
           }
         }
         context = { files: [], missingVoice: false, interrupt: interrupt.signal }

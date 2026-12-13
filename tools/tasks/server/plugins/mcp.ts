@@ -32,7 +32,7 @@ function resolveAgendaDateForWeekdays(weekdays: number[], today: string): string
   return today
 }
 
-function attachTaskAgenda(token: unknown, dateStr: string): void {
+function attachTaskAgenda(token: unknown, dateStr: string, imageOnly = true): void {
   if (typeof token !== 'string' || !token) return
   attachReplyImage(token, async () => {
     await ensureSqlitePragmas()
@@ -43,7 +43,7 @@ function attachTaskAgenda(token: unknown, dateStr: string): void {
       taskDate: dateStr,
       weekdayLabel: WEEKDAY_LABELS[weekday] ?? ''
     })
-  })
+  }, { imageOnly })
 }
 
 export default defineNitroPlugin(() => {
@@ -53,7 +53,7 @@ export default defineNitroPlugin(() => {
       'tasks_create',
       {
         title: '新增任务或周模板',
-        description: '新增一条带提醒时间的任务。传 date（如 2026-11-30，不传默认今天）创建某天的临时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。',
+        description: '新增一条带提醒时间的任务。传 date（如 2026-11-30，不传默认今天）创建某天的临时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           title: z.string().min(1).describe('任务标题'),
           remindTime: z.string().describe('提醒时间，24小时制 HH:mm，例如 "09:00" 或 "21:30"'),
@@ -130,7 +130,7 @@ export default defineNitroPlugin(() => {
       'tasks_complete',
       {
         title: '完成任务',
-        description: '将指定 ID（tsk_xxx）的任务标记为已完成（done）。',
+        description: '将指定 ID（tsk_xxx）的任务标记为已完成（done）。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           id: z.string().min(1).describe('任务实例 ID，如 tsk_xxxxxxxxxxxx')
         }
@@ -157,7 +157,7 @@ export default defineNitroPlugin(() => {
       'tasks_cancel',
       {
         title: '取消任务',
-        description: '取消指定任务：传入任务实例 ID（tsk_xxx）将当天该任务标记为已取消（不影响周模板）；传入模板 ID（tpl_xxx）则停用该周模板。',
+        description: '取消指定任务：传入任务实例 ID（tsk_xxx）将当天该任务标记为已取消（不影响周模板）；传入模板 ID（tpl_xxx）则停用该周模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           id: z.string().min(1).describe('任务实例 ID（tsk_xxx）或周模板 ID（tpl_xxx）')
         }
@@ -202,7 +202,7 @@ export default defineNitroPlugin(() => {
       'tasks_list',
       {
         title: '查看某天任务与周模板',
-        description: '查看指定日期（默认今天）的全部任务清单（含由周模板展开的任务与临时任务），可选一并返回周一至周日的模板列表。',
+        description: '查看指定日期（默认今天）的全部任务清单（含由周模板展开的任务与临时任务），可选一并返回周一至周日的模板列表。单日查询时工作台会自动发送日程图，回复只需极简一句话兜底；传 includeTemplates 时再完整列出模板。',
         inputSchema: {
           date: z.string().optional().describe('要查询的日期 YYYY-MM-DD，默认今天'),
           includeTemplates: z.boolean().optional().describe('是否一并返回周一至周日的重复模板（默认 false）')
@@ -220,7 +220,11 @@ export default defineNitroPlugin(() => {
         }
 
         const items = await listTasksForDate(db, date)
-        attachTaskAgenda(extra.requestInfo?.headers['x-workbench-turn'], date)
+        attachTaskAgenda(
+          extra.requestInfo?.headers['x-workbench-turn'],
+          date,
+          !args.includeTemplates
+        )
         const payload: Record<string, unknown> = {
           date,
           today: getTodayDateStr(),

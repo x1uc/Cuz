@@ -148,37 +148,40 @@ test('ChannelManager routes default, explicit, and broadcast outbound messages a
   }
 })
 
-test('Timeline can reuse a previous attachment only from a live turn of the same chat', async () => {
-  const { openMediaTurn, timelineFiles } = await import('./attachments')
+test('Turn files can reuse a previous attachment only from a live turn of the same chat', async () => {
+  const { openMediaTurn, getTurnFiles } = await import('./attachments')
   const file = { filename: 'image.png', data: Buffer.from('image') }
   const previous = openMediaTurn('chat', [file])
-  expect(timelineFiles(previous.token, previous.mediaId)?.files).toEqual([file])
+  expect(getTurnFiles(previous.token, previous.mediaId)?.files).toEqual([file])
   previous.close()
-  expect(() => timelineFiles(previous.token)).toThrow()
+  expect(() => getTurnFiles(previous.token)).toThrow()
   const next = openMediaTurn('chat', [])
   const other = openMediaTurn('another-chat', [])
   try {
-    expect(timelineFiles(next.token)?.files).toEqual([])
-    expect(timelineFiles(next.token, previous.mediaId)?.files).toEqual([file])
-    expect(() => timelineFiles(other.token, previous.mediaId)).toThrow()
-    expect(() => timelineFiles(undefined, previous.mediaId)).toThrow()
+    expect(getTurnFiles(next.token)?.files).toEqual([])
+    expect(getTurnFiles(next.token, previous.mediaId)?.files).toEqual([file])
+    expect(() => getTurnFiles(other.token, previous.mediaId)).toThrow()
+    expect(() => getTurnFiles(undefined, previous.mediaId)).toThrow()
   } finally {
     next.close()
     other.close()
   }
 })
 
-test('Timeline confirmations are scoped to the successful turn and flag missing audio', async () => {
-  const { openMediaTurn, confirmTimelineSave } = await import('./attachments')
+test('Turn replies are scoped to the successful turn and track consumed files', async () => {
+  const { openMediaTurn, setTurnReply } = await import('./attachments')
   const saved = openMediaTurn('chat', [])
   const failed = openMediaTurn('chat', [])
   const partial = openMediaTurn('chat', [], true)
   try {
-    confirmTimelineSave(saved.token, false)
-    confirmTimelineSave(partial.token, true)
-    expect(saved.timelineReply).toBe('已保存到 Timeline。')
-    expect(failed.timelineReply).toBeUndefined()
-    expect(partial.timelineReply).toContain('未能附上原音')
+    setTurnReply(saved.token, '已保存。', { consumeFiles: true })
+    setTurnReply(partial.token, '已保存，但未能附上原音。')
+    expect(saved.replyText).toBe('已保存。')
+    expect(saved.filesConsumed).toBe(true)
+    expect(failed.replyText).toBeUndefined()
+    expect(failed.filesConsumed).toBeUndefined()
+    expect(partial.replyText).toContain('未能附上原音')
+    expect(partial.filesConsumed).toBeUndefined()
   } finally {
     saved.close()
     failed.close()
@@ -238,7 +241,7 @@ test('a new message interrupts only its own chat, ignoring replays and stale rep
 })
 
 test('interrupted turns share originals but historical media IDs stay scoped to one message', async () => {
-  const { openMediaTurn, timelineFiles, acceptsToolCall } = await import('./attachments')
+  const { openMediaTurn, getTurnFiles, acceptsToolCall } = await import('./attachments')
   const controller = new AbortController()
   const pending = { files: [], missingVoice: false, interrupt: controller.signal }
   const [a, b] = ['1.png', '2.png'].map(filename => ({ filename, data: Buffer.from(filename) }))
@@ -251,16 +254,16 @@ test('interrupted turns share originals but historical media IDs stay scoped to 
   const second = openMediaTurn('photos', [b!], false, pending)
   second.close()
   const save = openMediaTurn('photos', [], false, pending)
-  expect(timelineFiles(save.token)?.files).toEqual([a, b])
-  expect(timelineFiles(save.token, second.mediaId)?.files).toEqual([a, b])
+  expect(getTurnFiles(save.token)?.files).toEqual([a, b])
+  expect(getTurnFiles(save.token, second.mediaId)?.files).toEqual([a, b])
   save.close()
   const later = openMediaTurn('photos', [])
-  expect(timelineFiles(later.token)?.files).toEqual([])
-  expect(timelineFiles(later.token, second.mediaId)?.files).toEqual([b])
+  expect(getTurnFiles(later.token)?.files).toEqual([])
+  expect(getTurnFiles(later.token, second.mediaId)?.files).toEqual([b])
   later.close()
 })
 
-test('attachReplyImage sends replyImage after reply text and tolerates non-auth image errors', async () => {
+test('attachReplyImage handles imageOnly, image-failure text fallback, and image+text modes', async () => {
   const { openMediaTurn, attachReplyImage } = await import('./attachments')
   const { runChannel } = await import('./worker')
   const previous = process.env.DATABASE_URL
@@ -268,7 +271,8 @@ test('attachReplyImage sends replyImage after reply text and tolerates non-auth 
   resetSqliteClient()
 
   const controller = new AbortController()
-  const firstDone = Promise.withResolvers<void>()
+  const m1Done = Promise.withResolvers<void>()
+  const m2Done = Promise.withResolvers<void>()
   const events: string[] = []
   const warnings: string[] = []
   let failImage = false
@@ -288,7 +292,7 @@ test('attachReplyImage sends replyImage after reply text and tolerates non-auth 
             }
           }
           if (cursor === '1') {
-            await firstDone.promise
+            await m1Done.promise
             return {
               cursor: '2',
               messages: [
@@ -296,48 +300,64 @@ test('attachReplyImage sends replyImage after reply text and tolerates non-auth 
               ]
             }
           }
+          if (cursor === '2') {
+            await m2Done.promise
+            return {
+              cursor: '3',
+              messages: [
+                { conversationId: 'chat', externalId: 'm3', senderId: 'me', receivedAt: Date.now(), text: '查模板', replyContext: 'c3' }
+              ]
+            }
+          }
           return new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
         },
         async reply(message, text, clientId) {
           events.push(`text:${message.externalId}:${text}:${clientId}`)
+          if (message.externalId === 'm2') m2Done.resolve()
         },
         async replyImage(message, image, clientId) {
           if (failImage) throw new Error('upload failed')
           events.push(`image:${message.externalId}:${image.toString()}:${clientId}`)
-          firstDone.resolve()
+          if (message.externalId === 'm1') m1Done.resolve()
+          if (message.externalId === 'm3') setTimeout(() => controller.abort(), 10)
         }
       },
       async (message, _signal, context) => {
         const turn = openMediaTurn('chat', [])
         try {
           if (message.externalId === 'm1') {
-            attachReplyImage(turn.token, async () => Buffer.from('agenda-1'))
+            // 1. imageOnly: true succeeds -> skips text, sends only image
+            attachReplyImage(turn.token, async () => Buffer.from('agenda-1'), { imageOnly: true })
             if (context && turn.replyImage) context.replyImage = turn.replyImage
             return '今天有 2 个任务。'
           }
-          failImage = true
-          attachReplyImage(turn.token, async () => Buffer.from('agenda-2'))
+          if (message.externalId === 'm2') {
+            // 2. imageOnly: true fails -> falls back to text
+            failImage = true
+            attachReplyImage(turn.token, async () => Buffer.from('agenda-2'), { imageOnly: true })
+            if (context && turn.replyImage) context.replyImage = turn.replyImage
+            return '已添加。'
+          }
+          // 3. imageOnly: false succeeds -> sends both text and image
+          failImage = false
+          attachReplyImage(turn.token, async () => Buffer.from('agenda-3'), { imageOnly: false })
           if (context && turn.replyImage) context.replyImage = turn.replyImage
-          return '已添加。'
+          return '已列出本周模板。'
         } finally {
           turn.close()
         }
       },
       AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]),
-      {
-        warn: (...args) => {
-          warnings.push(args.join(' '))
-          setTimeout(() => controller.abort(), 10)
-        }
-      }
+      { warn: (...args) => warnings.push(args.join(' ')) }
     )
 
-    expect(events).toHaveLength(3)
-    expect(events[0]).toMatch(/^text:m1:今天有 2 个任务。:cindypivot-/)
-    expect(events[1]).toMatch(/^image:m1:agenda-1:cindypivot-.*-image$/)
-    expect(events[2]).toMatch(/^text:m2:已添加。:cindypivot-/)
+    expect(events).toHaveLength(4)
+    expect(events[0]).toMatch(/^image:m1:agenda-1:cindypivot-.*-image$/)
+    expect(events[1]).toMatch(/^text:m2:已添加。:cindypivot-/)
+    expect(events[2]).toMatch(/^text:m3:已列出本周模板。:cindypivot-/)
+    expect(events[3]).toMatch(/^image:m3:agenda-3:cindypivot-.*-image$/)
     expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toContain('回复图片发送失败')
+    expect(warnings[0]).toContain('已降级发送文字')
   } finally {
     resetSqliteClient()
     if (previous === undefined) delete process.env.DATABASE_URL

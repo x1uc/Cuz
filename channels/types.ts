@@ -37,11 +37,16 @@ export interface MessageChannel {
   replyImage?(message: ChannelMessage, image: Buffer, clientId: string, signal: AbortSignal): Promise<void>
 }
 
+export interface ReplyImageAttachment {
+  render: () => Promise<Buffer>
+  imageOnly?: boolean
+}
+
 export interface ReplyContext {
   files: ChannelFile[]
   missingVoice: boolean
   interrupt: AbortSignal
-  replyImage?: () => Promise<Buffer>
+  replyImage?: ReplyImageAttachment
 }
 
 export type MessageHandler = (

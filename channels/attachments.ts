@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { ReplyContext } from './types'
+import type { ReplyContext, ReplyImageAttachment } from './types'
 
 export interface ChannelFile {
   filename: string
@@ -13,8 +13,9 @@ interface MediaContext {
   files: ChannelFile[]
   missingVoice: boolean
   interrupt?: AbortSignal
-  timelineReply?: string
-  replyImage?: () => Promise<Buffer>
+  replyText?: string
+  filesConsumed?: boolean
+  replyImage?: ReplyImageAttachment
 }
 
 const active = new Map<string, MediaContext>()
@@ -44,22 +45,35 @@ export function openMediaTurn(session: string, files: ChannelFile[], missingVoic
   return {
     token,
     mediaId,
-    get timelineReply() { return context.timelineReply },
+    get replyText() { return context.replyText },
+    get filesConsumed() { return context.filesConsumed },
     get replyImage() { return context.replyImage },
     close: () => active.delete(token)
   }
 }
 
-export function attachReplyImage(token: string | undefined, image: () => Promise<Buffer>) {
+export function attachReplyImage(
+  token: string | undefined,
+  render: () => Promise<Buffer>,
+  options?: { imageOnly?: boolean }
+) {
   if (!token) return
   const turn = active.get(token)
-  if (turn) turn.replyImage = image
+  if (turn) {
+    turn.replyImage = { render, imageOnly: options?.imageOnly }
+  }
 }
 
-export function confirmTimelineSave(token: string, missingVoice: boolean) {
+export function setTurnReply(
+  token: string | undefined,
+  text: string,
+  options?: { consumeFiles?: boolean }
+) {
+  if (!token) return
   const turn = active.get(token)
   if (!turn) return
-  turn.timelineReply = missingVoice ? '已保存到 Timeline，但未能附上原音。' : '已保存到 Timeline。'
+  turn.replyText = text
+  if (options?.consumeFiles) turn.filesConsumed = true
 }
 
 export function acceptsToolCall(token: string) {
@@ -67,7 +81,7 @@ export function acceptsToolCall(token: string) {
   return !!turn && !turn.interrupt?.aborted
 }
 
-export function timelineFiles(token: string | undefined, mediaId?: string) {
+export function getTurnFiles(token: string | undefined, mediaId?: string) {
   const turn = token ? active.get(token) : undefined
   if (token && !turn) throw new Error('当前消息已失效，请重新发送。')
   if (!mediaId) return turn

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, lte, notInArray, or, sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
-import { confirmTimelineSave, timelineFiles, type ChannelFile } from '../../../../channels/attachments'
+import { getTurnFiles, setTurnReply, type ChannelFile } from '../../../../channels/attachments'
 import * as feedSchema from '../db/schema'
 import { feedAttachmentBlobs, feedAttachments, feedPosts, type FeedAttachmentKind } from '../db/schema'
 import {
@@ -68,9 +68,9 @@ export default defineNitroPlugin(() => {
       'feed_create_post',
       {
         title: '发布时间线博文',
-        description: '将用户发来的文字与多媒体/文档（或从 Twitter 等外部平台收藏的帖子）合并发布为一条个人时间线博文。务必原封不动保留原始文本内容，不要改写或润色原文；收藏外部帖子时可附带原发帖人头像、昵称、handle 和原帖链接；AI 自己的评价请写入 aiInsight 字段。',
+        description: '将用户发来的文字与多媒体/文档（或从 Twitter 等外部平台收藏的帖子）合并发布为一条个人时间线博文。务必原封不动保留用户原文和语音转写并排除发布指令，不要改写或润色；保存纯图片时省略 content，除非用户提供或明确要求生成配文（工作台附件编号、操作指令和助手回复都不是配文）。当前轮次或未回复消息的附件由工作台自动附加，仅在明确引用已回复历史消息附件时传入 mediaId。收藏外部帖子时可附带原发帖人头像、昵称、handle 和原帖链接；AI 自己的评价写入 aiInsight。核对返回的 attachments 后再报告结果，保存成功时简短确认（如“已保存到 Timeline。”），不要复述正文、转写或文件信息。',
         inputSchema: {
-          mediaId: z.string().uuid().optional().describe('仅在保存之前微信消息的附件时传入那条消息的工作台附件编号。本次消息附件自动附加。'),
+          mediaId: z.string().uuid().optional().describe('仅在引用之前已回复消息的附件时传入对应的工作台附件编号；本轮或未回复附件会自动附加。'),
           content: z.string().optional().describe('原样保留用户提供的正文。保存无配文的图片时省略此项，工作台会自动附加消息中的图片。'),
           source: z.string().optional().describe('来源渠道，如 twitter / telegram / mcp（默认 mcp）'),
           sourceRef: z.string().optional().describe('外部消息或原帖唯一 ID，用于幂等去重'),
@@ -97,7 +97,7 @@ export default defineNitroPlugin(() => {
       },
       async (args, extra) => {
         const token = extra.requestInfo?.headers['x-workbench-turn']
-        const media = timelineFiles(typeof token === 'string' ? token : undefined, args.mediaId)
+        const media = getTurnFiles(typeof token === 'string' ? token : undefined, args.mediaId)
         await ensureSqlitePragmas()
         const db = useSqliteDb(feedSchema)
 
@@ -285,7 +285,11 @@ export default defineNitroPlugin(() => {
         })
 
         if (typeof token === 'string' && media) {
-          confirmTimelineSave(token, media.missingVoice)
+          setTurnReply(
+            token,
+            media.missingVoice ? '已保存到 Timeline，但未能附上原音。' : '已保存到 Timeline。',
+            { consumeFiles: true }
+          )
         }
 
         return {
