@@ -88,11 +88,15 @@ export const handlePiMessage: MessageHandler = async (message, signal, context) 
     ], { ...process.env, WORKBENCH_MCP_URL: url, WORKBENCH_TURN: token },
     { message: prompt, images: inputImages }, signal, context?.interrupt)
     if (context?.interrupt.aborted) return null
+    if (context && mediaTurn?.replyImage) context.replyImage = mediaTurn.replyImage
     if (imageOnly && reply) return '收到'
     return mediaTurn.timelineReply || reply || 'Pi 没有返回回复。'
   } catch (error) {
     signal.throwIfAborted()
-    if (mediaTurn?.timelineReply) return mediaTurn.timelineReply
+    if (mediaTurn?.timelineReply) {
+      if (context && mediaTurn.replyImage) context.replyImage = mediaTurn.replyImage
+      return mediaTurn.timelineReply
+    }
     console.warn('[pi] 消息处理失败', error instanceof Error ? error.name : '')
     return 'Pi 未能完成这条消息。如果请求涉及写入，请先在工作台确认结果。'
   } finally {

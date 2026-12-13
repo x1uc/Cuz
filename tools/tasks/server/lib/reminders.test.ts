@@ -6,6 +6,7 @@ import type { SendChannelMessageInput } from '../../../../channels/types'
 import type { SendChannelMessageResult } from '../../../../shared/channels'
 import * as schema from '../db/schema'
 import { createAdhocTask, createTemplates, listTasksForDate, updateTaskItem } from './engine'
+import { renderAgenda } from './dailyAgenda'
 import { dispatchDueTaskReminders, startTaskReminderPoller, triggerTaskReminderTest } from './reminders'
 
 async function createTestDb() {
@@ -80,6 +81,17 @@ test('dispatches due pending tasks once without retries and re-triggers when res
     expect(agenda.readUInt32BE(16)).toBe(1200)
     expect(agenda.readUInt32BE(20)).toBeGreaterThan(300)
     expect(agenda.equals(await sent[1]!.image!())).toBe(false)
+
+    // Plain (non-highlighted) agenda image for normal task replies differs from highlighted reminder image
+    const todayTasks = await listTasksForDate(db, '2026-12-13')
+    const plainAgenda = await renderAgenda(todayTasks, { taskDate: '2026-12-13', weekdayLabel: '周日' })
+    expect(plainAgenda.subarray(1, 4).toString()).toBe('PNG')
+    expect(plainAgenda.readUInt32BE(16)).toBe(1200)
+    expect(plainAgenda.equals(agenda)).toBe(false)
+
+    const emptyAgenda = await renderAgenda([], { taskDate: '2026-12-14', weekdayLabel: '周一' })
+    expect(emptyAgenda.subarray(1, 4).toString()).toBe('PNG')
+    expect(emptyAgenda.readUInt32BE(16)).toBe(1200)
 
     // Second poll at the same/later time must not re-send
     const second = await dispatchDueTaskReminders(db, send, { now: new Date('2026-12-13T02:00:05.000Z') })

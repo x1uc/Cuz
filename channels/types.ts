@@ -34,12 +34,14 @@ export interface MessageChannel {
   showTyping?(message: ChannelMessage, signal: AbortSignal): Promise<void>
   resolveMedia?(items: unknown[], signal: AbortSignal): Promise<{ images: Buffer[]; transcripts: string[]; recordings: VoiceRecording[]; missingVoice: boolean }>
   reply(message: ChannelMessage, text: string, clientId: string, signal: AbortSignal): Promise<void>
+  replyImage?(message: ChannelMessage, image: Buffer, clientId: string, signal: AbortSignal): Promise<void>
 }
 
 export interface ReplyContext {
   files: ChannelFile[]
   missingVoice: boolean
   interrupt: AbortSignal
+  replyImage?: () => Promise<Buffer>
 }
 
 export type MessageHandler = (

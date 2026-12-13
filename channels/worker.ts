@@ -62,6 +62,7 @@ export async function runChannel(
           // After a crash never replay a prompt that may have performed a write.
           const fallback = '消息处理在回复前中断。如果请求涉及写入，请先在工作台确认结果。'
           await retry(() => store.saveReply(row.id, fallback))
+          context.replyImage = undefined
           try {
             reply = await handleMessage({
               channelId, accountId, conversationId, externalId, senderId, receivedAt,
@@ -90,6 +91,16 @@ export async function runChannel(
         const clientId = `cindypivot-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
         const result = reply
         await retry(() => channel.reply({ ...row, media: undefined }, result, clientId, signal))
+        if (context.replyImage && channel.replyImage) {
+          try {
+            const image = await context.replyImage()
+            await channel.replyImage({ ...row, media: undefined }, image, `${clientId}-image`, signal)
+          } catch (error) {
+            if (error instanceof ChannelNeedsBinding) throw error
+            signal.throwIfAborted()
+            logger.warn(`[${channel.id}] 回复图片发送失败。`, error instanceof Error ? error.message : '')
+          }
+        }
         context = { files: [], missingVoice: false, interrupt: interrupt.signal }
       }
       await retry(() => store.complete(row.id, reply))

@@ -91,6 +91,9 @@ export function createWechatChannel(account: WechatAccount, client = createIlink
     },
     async reply(message, text, clientId, signal) {
       await client.sendText(account, message.senderId, message.replyContext, text, clientId, signal)
+    },
+    async replyImage(message, image, clientId, signal) {
+      await client.sendImage(account, message.senderId, message.replyContext, image, clientId, signal)
     }
   }
 }

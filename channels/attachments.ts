@@ -14,6 +14,7 @@ interface MediaContext {
   missingVoice: boolean
   interrupt?: AbortSignal
   timelineReply?: string
+  replyImage?: () => Promise<Buffer>
 }
 
 const active = new Map<string, MediaContext>()
@@ -44,8 +45,15 @@ export function openMediaTurn(session: string, files: ChannelFile[], missingVoic
     token,
     mediaId,
     get timelineReply() { return context.timelineReply },
+    get replyImage() { return context.replyImage },
     close: () => active.delete(token)
   }
+}
+
+export function attachReplyImage(token: string | undefined, image: () => Promise<Buffer>) {
+  if (!token) return
+  const turn = active.get(token)
+  if (turn) turn.replyImage = image
 }
 
 export function confirmTimelineSave(token: string, missingVoice: boolean) {

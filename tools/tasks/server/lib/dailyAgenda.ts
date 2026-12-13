@@ -9,6 +9,12 @@ export type AgendaTask = Pick<
   'id' | 'title' | 'notes' | 'status' | 'remindTime' | 'taskDate' | 'weekdayLabel'
 >
 
+export interface AgendaTarget {
+  taskDate: string
+  weekdayLabel: string
+  id?: string | null
+}
+
 const CANDIDATE_BROWSER_PATHS = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
@@ -34,7 +40,7 @@ function resolveChromeExecutable(): string | undefined {
   return undefined
 }
 
-export async function renderAgenda(tasks: AgendaTask[], current: AgendaTask): Promise<Buffer> {
+export async function renderAgenda(tasks: AgendaTask[], current: AgendaTarget): Promise<Buffer> {
   const rows = tasks.filter(
     task => task.status !== 'cancelled' && task.taskDate === current.taskDate
   )
@@ -56,7 +62,7 @@ export async function renderAgenda(tasks: AgendaTask[], current: AgendaTask): Pr
     await page.goto(templateUrl, { waitUntil: 'load' })
     await page.evaluate(async (payload) => {
       const render = (window as unknown as {
-        renderAgenda?: (data: { rows: AgendaTask[]; current: AgendaTask }) => Promise<void>
+        renderAgenda?: (data: { rows: AgendaTask[]; current: AgendaTarget }) => Promise<void>
       }).renderAgenda
       if (!render) throw new Error('日程模板未提供 renderAgenda 函数。')
       await render(payload)

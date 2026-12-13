@@ -189,6 +189,14 @@
     .tag:empty {
       display: none;
     }
+
+    .empty {
+      padding: 28px 18px;
+      text-align: center;
+      font-size: 15px;
+      font-weight: 500;
+      color: #8C887E;
+    }
   </style>
 </head>
 <body>
@@ -244,17 +252,24 @@
       const template = document.querySelector('template')
       list.replaceChildren()
 
-      for (const task of rows) {
-        const row = template.content.firstElementChild.cloneNode(true)
-        const active = task.id === current.id
-        const done = task.status === 'done'
-        row.classList.toggle('current', active)
-        row.classList.toggle('done', done && !active)
-        row.querySelector('time').textContent = task.remindTime
-        row.querySelector('.title').textContent = task.title
-        row.querySelector('.tag').textContent = active ? '当前' : ''
-        row.querySelector('p').textContent = (active || !done) ? (task.notes || '') : ''
-        list.append(row)
+      if (rows.length === 0) {
+        const empty = document.createElement('div')
+        empty.className = 'empty'
+        empty.textContent = '当日暂无待办安排'
+        list.append(empty)
+      } else {
+        for (const task of rows) {
+          const row = template.content.firstElementChild.cloneNode(true)
+          const active = Boolean(current.id) && task.id === current.id
+          const done = task.status === 'done'
+          row.classList.toggle('current', active)
+          row.classList.toggle('done', done && !active)
+          row.querySelector('time').textContent = task.remindTime
+          row.querySelector('.title').textContent = task.title
+          row.querySelector('.tag').textContent = active ? '当前' : ''
+          row.querySelector('p').textContent = (active || !done) ? (task.notes || '') : ''
+          list.append(row)
+        }
       }
 
       await document.fonts.ready

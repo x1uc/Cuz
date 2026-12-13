@@ -259,3 +259,88 @@ test('interrupted turns share originals but historical media IDs stay scoped to 
   expect(timelineFiles(later.token, second.mediaId)?.files).toEqual([b])
   later.close()
 })
+
+test('attachReplyImage sends replyImage after reply text and tolerates non-auth image errors', async () => {
+  const { openMediaTurn, attachReplyImage } = await import('./attachments')
+  const { runChannel } = await import('./worker')
+  const previous = process.env.DATABASE_URL
+  process.env.DATABASE_URL = 'file::memory:'
+  resetSqliteClient()
+
+  const controller = new AbortController()
+  const firstDone = Promise.withResolvers<void>()
+  const events: string[] = []
+  const warnings: string[] = []
+  let failImage = false
+
+  try {
+    await runChannel(
+      {
+        id: 'test',
+        accountId: 'test',
+        async receive(cursor, signal) {
+          if (!cursor) {
+            return {
+              cursor: '1',
+              messages: [
+                { conversationId: 'chat', externalId: 'm1', senderId: 'me', receivedAt: Date.now(), text: '查任务', replyContext: 'c1' }
+              ]
+            }
+          }
+          if (cursor === '1') {
+            await firstDone.promise
+            return {
+              cursor: '2',
+              messages: [
+                { conversationId: 'chat', externalId: 'm2', senderId: 'me', receivedAt: Date.now(), text: '加任务', replyContext: 'c2' }
+              ]
+            }
+          }
+          return new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+        },
+        async reply(message, text, clientId) {
+          events.push(`text:${message.externalId}:${text}:${clientId}`)
+        },
+        async replyImage(message, image, clientId) {
+          if (failImage) throw new Error('upload failed')
+          events.push(`image:${message.externalId}:${image.toString()}:${clientId}`)
+          firstDone.resolve()
+        }
+      },
+      async (message, _signal, context) => {
+        const turn = openMediaTurn('chat', [])
+        try {
+          if (message.externalId === 'm1') {
+            attachReplyImage(turn.token, async () => Buffer.from('agenda-1'))
+            if (context && turn.replyImage) context.replyImage = turn.replyImage
+            return '今天有 2 个任务。'
+          }
+          failImage = true
+          attachReplyImage(turn.token, async () => Buffer.from('agenda-2'))
+          if (context && turn.replyImage) context.replyImage = turn.replyImage
+          return '已添加。'
+        } finally {
+          turn.close()
+        }
+      },
+      AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]),
+      {
+        warn: (...args) => {
+          warnings.push(args.join(' '))
+          setTimeout(() => controller.abort(), 10)
+        }
+      }
+    )
+
+    expect(events).toHaveLength(3)
+    expect(events[0]).toMatch(/^text:m1:今天有 2 个任务。:cindypivot-/)
+    expect(events[1]).toMatch(/^image:m1:agenda-1:cindypivot-.*-image$/)
+    expect(events[2]).toMatch(/^text:m2:已添加。:cindypivot-/)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('回复图片发送失败')
+  } finally {
+    resetSqliteClient()
+    if (previous === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = previous
+  }
+})

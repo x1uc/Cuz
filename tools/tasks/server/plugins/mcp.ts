@@ -1,17 +1,50 @@
 import { z } from 'zod'
+import { attachReplyImage } from '../../../../channels/attachments'
 import * as tasksSchema from '../db/schema'
+import { renderAgenda } from '../lib/dailyAgenda'
 import {
   createAdhocTask,
   createTemplates,
   getConfiguredTimeZone,
+  getIsoWeekday,
   getTodayDateStr,
   isValidDateStr,
   listTasksForDate,
   listTemplates,
   normalizeRemindTime,
   updateTaskItem,
-  updateTemplate
+  updateTemplate,
+  WEEKDAY_LABELS
 } from '../lib/engine'
+
+function resolveAgendaDateForWeekdays(weekdays: number[], today: string): string {
+  const [y, m, d] = today.split('-').map(Number)
+  if (!y || !m || !d) return today
+  const daySet = new Set(weekdays)
+
+  for (let offset = 0; offset < 7; offset += 1) {
+    const dt = new Date(Date.UTC(y, m - 1, d + offset))
+    const dateStr = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
+    if (daySet.has(getIsoWeekday(dateStr))) {
+      return dateStr
+    }
+  }
+  return today
+}
+
+function attachTaskAgenda(token: unknown, dateStr: string): void {
+  if (typeof token !== 'string' || !token) return
+  attachReplyImage(token, async () => {
+    await ensureSqlitePragmas()
+    const db = useSqliteDb(tasksSchema)
+    const tasks = await listTasksForDate(db, dateStr)
+    const weekday = getIsoWeekday(dateStr)
+    return renderAgenda(tasks, {
+      taskDate: dateStr,
+      weekdayLabel: WEEKDAY_LABELS[weekday] ?? ''
+    })
+  })
+}
 
 export default defineNitroPlugin(() => {
   registerMcpPlugin('tasks', (server) => {
@@ -30,7 +63,7 @@ export default defineNitroPlugin(() => {
           notes: z.string().optional().describe('可选备注说明')
         }
       },
-      async (args) => {
+      async (args, extra) => {
         await ensureSqlitePragmas()
         const db = useSqliteDb(tasksSchema)
 
@@ -55,6 +88,10 @@ export default defineNitroPlugin(() => {
             remindTime,
             notes: args.notes ?? null
           })
+          attachTaskAgenda(
+            extra.requestInfo?.headers['x-workbench-turn'],
+            resolveAgendaDateForWeekdays(weekdays, getTodayDateStr())
+          )
           return {
             content: [{
               type: 'text',
@@ -77,6 +114,7 @@ export default defineNitroPlugin(() => {
           remindTime,
           notes: args.notes ?? null
         })
+        attachTaskAgenda(extra.requestInfo?.headers['x-workbench-turn'], item.taskDate)
 
         return {
           content: [{
@@ -97,7 +135,7 @@ export default defineNitroPlugin(() => {
           id: z.string().min(1).describe('任务实例 ID，如 tsk_xxxxxxxxxxxx')
         }
       },
-      async ({ id }) => {
+      async ({ id }, extra) => {
         await ensureSqlitePragmas()
         const db = useSqliteDb(tasksSchema)
         const item = await updateTaskItem(db, id, { status: 'done' })
@@ -107,6 +145,7 @@ export default defineNitroPlugin(() => {
             content: [{ type: 'text', text: `未找到任务：${id}` }]
           }
         }
+        attachTaskAgenda(extra.requestInfo?.headers['x-workbench-turn'], item.taskDate)
         return {
           content: [{ type: 'text', text: JSON.stringify({ item }, null, 2) }]
         }
@@ -123,7 +162,7 @@ export default defineNitroPlugin(() => {
           id: z.string().min(1).describe('任务实例 ID（tsk_xxx）或周模板 ID（tpl_xxx）')
         }
       },
-      async ({ id }) => {
+      async ({ id }, extra) => {
         await ensureSqlitePragmas()
         const db = useSqliteDb(tasksSchema)
 
@@ -135,6 +174,10 @@ export default defineNitroPlugin(() => {
               content: [{ type: 'text', text: `未找到周模板：${id}` }]
             }
           }
+          attachTaskAgenda(
+            extra.requestInfo?.headers['x-workbench-turn'],
+            resolveAgendaDateForWeekdays([tpl.weekday], getTodayDateStr())
+          )
           return {
             content: [{ type: 'text', text: JSON.stringify({ kind: 'template', item: tpl }, null, 2) }]
           }
@@ -147,6 +190,7 @@ export default defineNitroPlugin(() => {
             content: [{ type: 'text', text: `未找到任务：${id}` }]
           }
         }
+        attachTaskAgenda(extra.requestInfo?.headers['x-workbench-turn'], item.taskDate)
         return {
           content: [{ type: 'text', text: JSON.stringify({ kind: 'task', item }, null, 2) }]
         }
@@ -164,7 +208,7 @@ export default defineNitroPlugin(() => {
           includeTemplates: z.boolean().optional().describe('是否一并返回周一至周日的重复模板（默认 false）')
         }
       },
-      async (args) => {
+      async (args, extra) => {
         await ensureSqlitePragmas()
         const db = useSqliteDb(tasksSchema)
         const date = args.date?.trim() || getTodayDateStr()
@@ -176,6 +220,7 @@ export default defineNitroPlugin(() => {
         }
 
         const items = await listTasksForDate(db, date)
+        attachTaskAgenda(extra.requestInfo?.headers['x-workbench-turn'], date)
         const payload: Record<string, unknown> = {
           date,
           today: getTodayDateStr(),
