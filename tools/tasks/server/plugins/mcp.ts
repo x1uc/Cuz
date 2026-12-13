@@ -4,7 +4,6 @@ import {
   createAdhocTask,
   createTemplates,
   getConfiguredTimeZone,
-  getDueReminders,
   getTodayDateStr,
   isValidDateStr,
   listTasksForDate,
@@ -154,39 +153,7 @@ export default defineNitroPlugin(() => {
       }
     )
 
-    // 4. tasks_get_due_reminders
-    server.registerTool(
-      'tasks_get_due_reminders',
-      {
-        title: '获取待提醒任务',
-        description: '获取所有已到达提醒时间、尚未提醒过、且仍处于未完成状态（pending）的任务。会自动展开当天对应的周一至周日模板任务。默认在返回时自动记录已提醒时间（remindedAt）防止重复推送。',
-        inputSchema: {
-          onlyToday: z.boolean().optional().describe('是否仅获取今天的到期提醒（默认 true；传 false 可同时获取过去积压未提醒任务）'),
-          markAsReminded: z.boolean().optional().describe('获取后是否立即标记为已提醒（默认 true，避免下次轮询重复提醒；传 false 仅预览不标记）')
-        }
-      },
-      async (args) => {
-        await ensureSqlitePragmas()
-        const db = useSqliteDb(tasksSchema)
-        const result = await getDueReminders(db, {
-          onlyToday: args.onlyToday ?? true,
-          markAsReminded: args.markAsReminded ?? true
-        })
-
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              timeZone: getConfiguredTimeZone(),
-              count: result.items.length,
-              ...result
-            }, null, 2)
-          }]
-        }
-      }
-    )
-
-    // 5. tasks_list
+    // 4. tasks_list
     server.registerTool(
       'tasks_list',
       {

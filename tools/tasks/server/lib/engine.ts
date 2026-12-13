@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { and, asc, eq, inArray, isNull, lte } from 'drizzle-orm'
+import { and, asc, eq, isNull } from 'drizzle-orm'
 import type { LibSQLDatabase } from 'drizzle-orm/libsql'
 import * as tasksSchema from '../db/schema'
 import { tasksItems, tasksTemplates, type TaskItemRow, type TaskStatus, type TaskTemplateRow } from '../db/schema'
@@ -292,63 +292,6 @@ export async function updateTaskItem(
   await db.update(tasksItems).set(updates).where(eq(tasksItems.id, id))
   const updatedRows = await db.select().from(tasksItems).where(eq(tasksItems.id, id)).limit(1)
   return updatedRows[0] ? serializeTaskItem(updatedRows[0]) : null
-}
-
-export async function getDueReminders(
-  db: TasksDb,
-  options: {
-    now?: Date
-    onlyToday?: boolean
-    markAsReminded?: boolean
-  } = {}
-): Promise<{
-  checkedAt: string
-  today: string
-  markedAsReminded: boolean
-  items: SerializedTaskItem[]
-}> {
-  const now = options.now ?? new Date()
-  const today = getTodayDateStr(now)
-  const onlyToday = options.onlyToday ?? true
-  const markAsReminded = options.markAsReminded ?? true
-
-  // Always materialize today's weekly templates first even if UI was never opened today
-  await ensureDateMaterialized(db, today)
-
-  const conditions = [
-    eq(tasksItems.status, 'pending'),
-    isNull(tasksItems.remindedAt),
-    lte(tasksItems.remindAt, now)
-  ]
-  if (onlyToday) {
-    conditions.push(eq(tasksItems.taskDate, today))
-  }
-
-  const dueRows = await db
-    .select()
-    .from(tasksItems)
-    .where(and(...conditions))
-    .orderBy(asc(tasksItems.taskDate), asc(tasksItems.remindAt))
-
-  if (markAsReminded && dueRows.length > 0) {
-    const ids = dueRows.map((r) => r.id)
-    await db
-      .update(tasksItems)
-      .set({ remindedAt: now, updatedAt: now })
-      .where(inArray(tasksItems.id, ids))
-
-    for (const row of dueRows) {
-      row.remindedAt = now
-      row.updatedAt = now
-    }
-  }
-
-  return {
-    checkedAt: now.toISOString(),
-    today,
-    markedAsReminded: markAsReminded,
-    items: dueRows.map(serializeTaskItem)
-  }
 }
 
 export async function listTemplates(db: TasksDb, weekday?: number): Promise<SerializedTaskTemplate[]> {
