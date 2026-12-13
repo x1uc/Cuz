@@ -1,7 +1,22 @@
-import { and, asc, eq, isNull } from 'drizzle-orm'
+import { chmod } from 'node:fs/promises'
+import type { Client } from '@libsql/client'
+import { and, asc, desc, eq, isNull, ne } from 'drizzle-orm'
 import { integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core'
-import { ensureSqlitePragmas, getSqliteClient, useSqliteDb } from '../server/utils/sqlite'
+import { ensureSqlitePragmas, getDatabaseUrl, getSqliteClient, useSqliteDb } from '../server/utils/sqlite'
 import type { ChannelMessage, MessageChannel } from './types'
+
+const accounts = sqliteTable('channel_accounts', {
+  channelId: text('channel_id').primaryKey(),
+  accountId: text('account_id').notNull(),
+  ownerId: text('owner_id').notNull(),
+  configJson: text('config_json').notNull(),
+  updatedAt: integer('updated_at').notNull()
+})
+
+const settings = sqliteTable('channel_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull()
+})
 
 const cursors = sqliteTable('channel_cursors', {
   channelId: text('channel_id').notNull(),
@@ -23,9 +38,39 @@ const messages = sqliteTable('channel_messages', {
   processedAt: integer('processed_at')
 }, table => [unique().on(table.channelId, table.accountId, table.conversationId, table.externalId)])
 
-export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'accountId'>) {
+const initializedClients = new WeakSet<Client>()
+
+async function hardenLocalDatabasePermissions(client: Client): Promise<void> {
+  if (!getDatabaseUrl().startsWith('file:')) return
+  const databases = await client.execute('PRAGMA database_list')
+  const path = databases.rows.find(row => row.name === 'main')?.file
+  if (typeof path !== 'string' || !path) return
+
+  await chmod(path, 0o600)
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    await chmod(path + suffix, 0o600).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+  }
+}
+
+async function ensureChannelTables(): Promise<void> {
   await ensureSqlitePragmas()
-  await getSqliteClient().batch([
+  const client = getSqliteClient()
+  if (initializedClients.has(client)) return
+
+  await client.batch([
+    `CREATE TABLE IF NOT EXISTS channel_accounts (
+      channel_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS channel_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS channel_cursors (
       channel_id TEXT NOT NULL, account_id TEXT NOT NULL, cursor TEXT NOT NULL,
       PRIMARY KEY (channel_id, account_id)
@@ -40,6 +85,77 @@ export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'acc
     `CREATE INDEX IF NOT EXISTS channel_messages_pending
       ON channel_messages (channel_id, account_id, id) WHERE processed_at IS NULL`
   ], 'write')
+
+  await hardenLocalDatabasePermissions(client)
+  initializedClients.add(client)
+}
+
+export interface ChannelAccountRecord {
+  channelId: string
+  accountId: string
+  ownerId: string
+  configJson: string
+  updatedAt: number
+}
+
+export async function openChannelAccountStore() {
+  await ensureChannelTables()
+  const db = useSqliteDb({ accounts })
+
+  return {
+    async get(channelId: string): Promise<ChannelAccountRecord | undefined> {
+      const [row] = await db.select().from(accounts).where(eq(accounts.channelId, channelId)).limit(1)
+      return row
+    },
+    async save(record: Omit<ChannelAccountRecord, 'updatedAt'>): Promise<void> {
+      const updatedAt = Date.now()
+      await db.insert(accounts).values({ ...record, updatedAt }).onConflictDoUpdate({
+        target: accounts.channelId,
+        set: {
+          accountId: record.accountId,
+          ownerId: record.ownerId,
+          configJson: record.configJson,
+          updatedAt
+        }
+      })
+    },
+    async delete(channelId: string): Promise<void> {
+      await db.delete(accounts).where(eq(accounts.channelId, channelId))
+    }
+  }
+}
+
+const DEFAULT_OUTBOUND_CHANNEL_KEY = 'default_outbound_channel'
+
+export async function openChannelSettingsStore() {
+  await ensureChannelTables()
+  const db = useSqliteDb({ settings })
+
+  return {
+    async getDefaultOutboundChannel(): Promise<string | null> {
+      const [row] = await db.select({ value: settings.value })
+        .from(settings)
+        .where(eq(settings.key, DEFAULT_OUTBOUND_CHANNEL_KEY))
+        .limit(1)
+      return row?.value ? row.value : null
+    },
+    async setDefaultOutboundChannel(channelId: string | null): Promise<void> {
+      if (channelId === null) {
+        await db.delete(settings).where(eq(settings.key, DEFAULT_OUTBOUND_CHANNEL_KEY))
+        return
+      }
+      await db.insert(settings)
+        .values({ key: DEFAULT_OUTBOUND_CHANNEL_KEY, value: channelId })
+        .onConflictDoUpdate({
+          target: settings.key,
+          set: { value: channelId }
+        })
+    }
+  }
+}
+
+export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'accountId'>) {
+  await ensureChannelTables()
 
   const db = useSqliteDb({ cursors, messages })
   const account = { channelId: channel.id, accountId: channel.accountId }
@@ -72,6 +188,18 @@ export async function openMessageStore(channel: Pick<MessageChannel, 'id' | 'acc
     },
     async complete(id: number, replyText: string | null) {
       await db.update(messages).set({ processedAt: Date.now(), replyText }).where(eq(messages.id, id))
+    },
+    async latestReplyContext(conversationId: string): Promise<string> {
+      const [row] = await db.select({ replyContext: messages.replyContext })
+        .from(messages)
+        .where(and(
+          sameAccount,
+          eq(messages.conversationId, conversationId),
+          ne(messages.replyContext, '')
+        ))
+        .orderBy(desc(messages.id))
+        .limit(1)
+      return row?.replyContext ?? ''
     }
   }
 }

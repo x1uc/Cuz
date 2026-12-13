@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { isLosslessNumber, parse } from 'lossless-json'
 import { z } from 'zod'
-import { ChannelNeedsBinding } from '../../../../channels/types'
+import { ChannelNeedsBinding } from '../../types'
 
 const defaultOrigin = 'https://ilinkai.weixin.qq.com'
 const protocolVersion = [3, 0, 1] as const

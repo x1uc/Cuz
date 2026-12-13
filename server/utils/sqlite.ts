@@ -27,6 +27,14 @@ export function getSqliteClient(): Client {
   return clientInstance
 }
 
+export function resetSqliteClient(): void {
+  if (clientInstance) {
+    clientInstance.close()
+    clientInstance = null
+  }
+  pragmasInitialized = false
+}
+
 export async function ensureSqlitePragmas(): Promise<void> {
   if (pragmasInitialized) return
   const client = getSqliteClient()

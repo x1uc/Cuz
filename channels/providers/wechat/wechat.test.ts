@@ -1,14 +1,14 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getSqliteClient } from '../../../../server/utils/sqlite'
-import { runChannel } from '../../../../channels/worker'
+import { getSqliteClient, resetSqliteClient } from '../../../server/utils/sqlite'
+import { openChannelAccountStore } from '../../store'
+import { ChannelActionError } from '../../types'
+import { runChannel } from '../../worker'
 import { bindWechat } from './binding'
-import { loadWechatAccount, saveWechatAccount } from './credentials'
+import { createWechatChannel, createWechatDriver } from './driver'
 import { createIlinkClient } from './ilink'
-import { createWechatChannel } from './plugin'
-import { createWechatService } from './service'
 
 test('binding follows the redirect and submits the PIN before accepting credentials', async () => {
   const requests: URL[] = []
@@ -41,14 +41,18 @@ test('binding follows the redirect and submits the PIN before accepting credenti
   expect(account.ownerId).toBe('owner')
 })
 
-test('stores cursor and large message IDs, resumes an unsent reply, and ignores replays', async () => {
+test('stores cursor and large message IDs, resumes an unsent reply, ignores replays, and supports outbound send + disconnect', async () => {
   const previousDb = process.env.DATABASE_URL
   const directory = await mkdtemp(join(tmpdir(), 'workbench-wechat-'))
   const dbPath = join(directory, 'app.db')
-  const accountPath = join(directory, 'account.json')
   process.env.DATABASE_URL = `file:${dbPath}`
+  resetSqliteClient()
+
   const account = {
-    accountId: 'bot', ownerId: 'owner', token: 'token', origin: 'https://ilinkai.weixin.qq.com'
+    accountId: 'bot',
+    ownerId: 'owner',
+    token: 'token',
+    origin: 'https://ilinkai.weixin.qq.com'
   }
   const message = `{
     "message_id": 18446744073709551614,
@@ -65,6 +69,7 @@ test('stores cursor and large message IDs, resumes an unsent reply, and ignores 
   let cursor: string | undefined
   let polls = 0
   let secondRunSends = 0
+
   const firstClient = createIlinkClient(async (url, init) => {
     if (url.pathname.endsWith('/getupdates')) return replay.clone()
     sentId = JSON.parse(String(init.body)).msg.client_id
@@ -89,45 +94,84 @@ test('stores cursor and large message IDs, resumes an unsent reply, and ignores 
     handled++
     return '已收到'
   }
+
   try {
     await runChannel(createWechatChannel(account, firstClient), handle, firstRun.signal)
     await runChannel(createWechatChannel(account, secondClient), handle, secondRun.signal)
     expect(cursor).toBe('next')
     expect(handled).toBe(1)
     expect(secondRunSends).toBe(1)
+
     const rows = await getSqliteClient().execute('SELECT external_id, processed_at FROM channel_messages')
     expect(rows.rows).toHaveLength(1)
     expect(rows.rows[0]?.external_id).toBe('18446744073709551614')
     expect(rows.rows[0]?.processed_at).toBeGreaterThan(0)
 
+    const accountStore = await openChannelAccountStore()
+    await accountStore.save({
+      channelId: 'wechat',
+      accountId: account.accountId,
+      ownerId: account.ownerId,
+      configJson: JSON.stringify({ token: account.token, origin: account.origin })
+    })
+
     const { promise: polled, resolve: onPoll } = Promise.withResolvers<string>()
     let stopped = false
-    const appClient = createIlinkClient((_url, init) => new Promise((_resolve, reject) => {
-      onPoll(JSON.parse(String(init.body)).get_updates_buf)
-      init.signal?.addEventListener('abort', () => {
-        stopped = true
-        reject(init.signal?.reason)
-      }, { once: true })
-    }))
-    const service = createWechatService(accountPath, handle, appClient)
+    let sessionExpired = false
+    const outboundBodies: Array<Record<string, unknown>> = []
+
+    const appClient = createIlinkClient((url, init) => {
+      if (url.pathname.endsWith('/sendmessage')) {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        outboundBodies.push(body)
+        if (sessionExpired) {
+          return Promise.resolve(Response.json({ errcode: -14 }))
+        }
+        return Promise.resolve(Response.json({ ret: 0 }))
+      }
+      return new Promise((_resolve, reject) => {
+        onPoll(JSON.parse(String(init.body)).get_updates_buf)
+        init.signal?.addEventListener('abort', () => {
+          stopped = true
+          reject(init.signal?.reason)
+        }, { once: true })
+      })
+    })
+
+    const driver = createWechatDriver(handle, appClient)
     try {
-      await writeFile(accountPath, JSON.stringify(account), { mode: 0o600 })
-      await service.start()
-      expect(service.status()).toEqual({ state: 'bound' })
+      await driver.start()
+      expect(driver.status()).toEqual({ state: 'connected', accountLabel: 'owner' })
       expect(await polled).toBe('next')
-      expect(await loadWechatAccount(accountPath)).toEqual(account)
       expect((await stat(dbPath)).mode & 0o777).toBe(0o600)
-      await expect(stat(accountPath)).rejects.toMatchObject({ code: 'ENOENT' })
+
+      // Outbound send reuses latest reply_context and builds deterministic clientId from dedupeKey
+      const firstSend = await driver.send!({ text: '定时提醒：喝水', dedupeKey: 'task-1' }, AbortSignal.timeout(2_000))
+      const secondSend = await driver.send!({ text: '定时提醒：喝水', dedupeKey: 'task-1' }, AbortSignal.timeout(2_000))
+      expect(firstSend.clientId).toBe(secondSend.clientId)
+      expect((outboundBodies[0] as { msg: { context_token: string; to_user_id: string } }).msg.context_token).toBe('reply-context')
+      expect((outboundBodies[0] as { msg: { to_user_id: string } }).msg.to_user_id).toBe('owner')
+
+      // Submitting PIN when not waiting throws 409 ChannelActionError
+      await expect(driver.handleAction!({ action: 'pin', pin: '1234' })).rejects.toMatchObject({
+        statusCode: 409
+      } satisfies Partial<ChannelActionError>)
+
+      // Session expiry (-14) during outbound send marks driver as error
+      sessionExpired = true
+      await expect(driver.send!({ text: '失效测试' }, AbortSignal.timeout(2_000))).rejects.toThrow('微信会话已失效')
+      expect(driver.status().state).toBe('error')
+
+      // Sending while not connected fails cleanly
+      await expect(driver.send!({ text: '未连接测试' }, AbortSignal.timeout(2_000))).rejects.toThrow('微信尚未绑定')
+
+      // Disconnect clears account record and sets unbound
+      expect(await driver.handleAction!({ action: 'disconnect' })).toEqual({ state: 'unbound' })
+      expect(await accountStore.get('wechat')).toBeUndefined()
     } finally {
-      await service.close()
+      await driver.close()
     }
     expect(stopped).toBe(true)
-
-    const rebound = { ...account, token: 'new-token' }
-    await saveWechatAccount(rebound)
-    await writeFile(accountPath, JSON.stringify(account), { mode: 0o600 })
-    expect(await loadWechatAccount(accountPath)).toEqual(rebound)
-    expect((await stat(accountPath)).isFile()).toBe(true)
 
     const interrupted = new AbortController()
     const resumed = new AbortController()
@@ -150,7 +194,7 @@ test('stores cursor and large message IDs, resumes an unsent reply, and ignores 
     await runChannel(createWechatChannel(account, resumedClient), handle, resumed.signal)
     expect(handled).toBe(1)
   } finally {
-    getSqliteClient().close()
+    resetSqliteClient()
     if (previousDb === undefined) delete process.env.DATABASE_URL
     else process.env.DATABASE_URL = previousDb
     await rm(directory, { recursive: true, force: true })

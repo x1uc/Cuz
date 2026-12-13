@@ -1,3 +1,5 @@
+import type { ChannelMeta, ChannelStatus } from '../shared/channels'
+
 export interface IncomingMessage {
   externalId: string
   conversationId: string
@@ -26,3 +28,34 @@ export type MessageHandler = (
 ) => string | null | Promise<string | null>
 
 export class ChannelNeedsBinding extends Error {}
+
+export class ChannelActionError extends Error {
+  readonly statusCode: number
+
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.statusCode = statusCode
+  }
+}
+
+export interface OutboundMessage {
+  text: string
+  source?: string
+  dedupeKey?: string
+  recipient?: string
+}
+
+export interface SendChannelMessageInput extends OutboundMessage {
+  target?: 'default' | 'all' | string | string[]
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface ChannelDriver {
+  readonly meta: ChannelMeta
+  status(): ChannelStatus
+  start(): Promise<void>
+  close(): Promise<void>
+  handleAction?(payload: unknown): Promise<ChannelStatus> | ChannelStatus
+  send?(message: OutboundMessage, signal: AbortSignal): Promise<{ clientId: string }>
+}

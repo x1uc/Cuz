@@ -4,18 +4,26 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { MessageHandler } from './types'
 
+const CHANNEL_LABELS: Record<string, string> = {
+  wechat: '微信',
+  feishu: '飞书',
+  telegram: 'Telegram',
+  discord: 'Discord'
+}
+
 const systemPrompt = [
   '你是个人工作台的消息助手。用简洁的中文回答。',
   '涉及工作台中的任务、提醒或时间线时，使用工作台 MCP 工具查询或执行用户明确要求的操作。',
   '工具调用失败时，说明结果未确认。'
 ].join('\n')
 
-export const handlePiMessage: MessageHandler = async ({ text }, signal) => {
+export const handlePiMessage: MessageHandler = async ({ channelId, text }, signal) => {
   signal.throwIfAborted()
   const userExecutable = join(homedir(), '.local', 'bin', 'pi')
   const executable = process.env.WORKBENCH_PI_EXECUTABLE || (existsSync(userExecutable) ? userExecutable : 'pi')
   const port = process.env.NITRO_PORT || process.env.PORT || '3000'
   const url = process.env.WORKBENCH_MCP_URL || `http://127.0.0.1:${port}/api/mcp`
+  const channelLabel = CHANNEL_LABELS[channelId] ?? channelId
 
   try {
     const reply = await new Promise<string>((resolveReply, reject) => {
@@ -37,7 +45,7 @@ export const handlePiMessage: MessageHandler = async ({ text }, signal) => {
         else resolveReply(stdout.trim())
       })
       child.stdin?.on('error', reject)
-      child.stdin?.end(`微信消息正文：\n${text}`)
+      child.stdin?.end(`${channelLabel}消息正文：\n${text}`)
     })
     return reply || 'Pi 没有返回回复。'
   } catch (error) {

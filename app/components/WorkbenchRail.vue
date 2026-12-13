@@ -16,6 +16,10 @@ const isToolActive = (tool: ToolManifest) => {
   return route.path === tool.route || route.path.startsWith(`${tool.route}/`)
 }
 
+const isChannelsActive = computed(() => {
+  return route.path === '/channels' || route.path.startsWith('/channels/')
+})
+
 const isToolLive = (tool: ToolManifest) => {
   return Boolean(liveStates[tool.id]?.value)
 }
@@ -114,6 +118,33 @@ onBeforeUnmount(() => {
     </nav>
 
     <div class="wb-rail-footer">
+      <NuxtLink
+        to="/channels"
+        class="wb-system-btn"
+        :class="{ 'is-active': isChannelsActive }"
+        aria-label="消息渠道"
+        :aria-current="isChannelsActive ? 'page' : undefined"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          width="17"
+          height="17"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="square"
+          stroke-linejoin="miter"
+          aria-hidden="true"
+        >
+          <path d="M4 5h16v11H9l-5 4V5Z" />
+          <path d="M8 10h8" />
+        </svg>
+
+        <span class="wb-tooltip" role="tooltip">
+          <span class="wb-tooltip-name">消息渠道</span>
+        </span>
+      </NuxtLink>
+
       <button
         type="button"
         class="wb-theme-btn"
@@ -301,6 +332,8 @@ onBeforeUnmount(() => {
 
 .wb-avatar-link:hover .wb-tooltip,
 .wb-avatar-link:focus-visible .wb-tooltip,
+.wb-system-btn:hover .wb-tooltip,
+.wb-system-btn:focus-visible .wb-tooltip,
 .wb-theme-btn:hover .wb-tooltip,
 .wb-theme-btn:focus-visible .wb-tooltip {
   opacity: 1;
@@ -310,9 +343,12 @@ onBeforeUnmount(() => {
   padding-top: 12px;
   width: 100%;
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
 }
 
+.wb-system-btn,
 .wb-theme-btn {
   position: relative;
   width: 38px;
@@ -321,15 +357,23 @@ onBeforeUnmount(() => {
   border: 1px solid var(--wb-border);
   background: var(--wb-surface);
   color: var(--wb-muted);
+  text-decoration: none;
   display: flex;
   align-items: center;
   justify-content: center;
   transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
+.wb-system-btn:hover,
 .wb-theme-btn:hover {
   color: var(--wb-ink);
   border-color: var(--wb-border-strong);
+  background: var(--wb-hover);
+}
+
+.wb-system-btn.is-active {
+  color: var(--wb-ink);
+  border-color: var(--wb-ink);
   background: var(--wb-hover);
 }
 
@@ -357,6 +401,8 @@ onBeforeUnmount(() => {
 
   .wb-rail-footer {
     width: auto;
+    flex-direction: row;
+    gap: 8px;
     padding-top: 0;
     padding-left: 8px;
   }

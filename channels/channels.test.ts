@@ -1,0 +1,149 @@
+import { expect, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { ChannelStatus } from '../shared/channels'
+import { resetSqliteClient } from '../server/utils/sqlite'
+import { createChannelManager } from './manager'
+import { ChannelActionError, type ChannelDriver } from './types'
+
+function createMockDriver(options: {
+  id: string
+  name?: string
+  outbound?: boolean
+  initialStatus?: ChannelStatus
+  onSend?: (text: string) => Promise<string> | string
+}): ChannelDriver & { setStatus(next: ChannelStatus): void; sent: string[] } {
+  let status: ChannelStatus = options.initialStatus ?? { state: 'connected' }
+  const sent: string[] = []
+  const outbound = options.outbound ?? true
+
+  return {
+    meta: {
+      id: options.id,
+      name: options.name ?? options.id,
+      description: `${options.id} mock driver`,
+      authMode: 'credentials',
+      capabilities: { inbound: true, outbound }
+    },
+    sent,
+    setStatus(next: ChannelStatus) {
+      status = next
+    },
+    status() {
+      return status
+    },
+    async start() {},
+    async close() {},
+    ...(outbound
+      ? {
+          async send(message: { text: string }) {
+            sent.push(message.text)
+            const clientId = options.onSend ? await options.onSend(message.text) : `${options.id}-msg-${sent.length}`
+            return { clientId }
+          }
+        }
+      : {})
+  }
+}
+
+test('ChannelManager routes default, explicit, and broadcast outbound messages and persists default preference', async () => {
+  const previousDb = process.env.DATABASE_URL
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-channels-'))
+  process.env.DATABASE_URL = `file:${join(directory, 'app.db')}`
+  resetSqliteClient()
+
+  try {
+    const wechat = createMockDriver({ id: 'wechat', name: '微信' })
+    const telegram = createMockDriver({ id: 'telegram', name: 'Telegram' })
+    const inboundOnly = createMockDriver({ id: 'inbound-only', outbound: false })
+    const failing = createMockDriver({
+      id: 'feishu',
+      name: '飞书',
+      onSend() {
+        throw new Error('飞书 webhook 超时')
+      }
+    })
+
+    const manager = createChannelManager([wechat, telegram, inboundOnly, failing])
+    await manager.start()
+
+    // 1. No default set -> auto-picks first connected outbound channel (wechat)
+    const initialOverview = await manager.overview()
+    expect(initialOverview.defaultChannelId).toBeNull()
+    expect(initialOverview.effectiveDefaultChannelId).toBe('wechat')
+
+    const autoSend = await manager.send({ text: '自动路由消息' })
+    expect(autoSend).toEqual({
+      ok: true,
+      allSucceeded: true,
+      results: [{ channelId: 'wechat', ok: true, clientId: 'wechat-msg-1' }]
+    })
+
+    // 2. Persist default channel preference and verify across new manager instance
+    await expect(manager.setDefaultChannel('unknown')).rejects.toMatchObject({ statusCode: 404 } satisfies Partial<ChannelActionError>)
+    await expect(manager.setDefaultChannel('inbound-only')).rejects.toMatchObject({ statusCode: 400 } satisfies Partial<ChannelActionError>)
+
+    const updatedOverview = await manager.setDefaultChannel('telegram')
+    expect(updatedOverview.defaultChannelId).toBe('telegram')
+    expect(updatedOverview.effectiveDefaultChannelId).toBe('telegram')
+
+    const managerReloaded = createChannelManager([wechat, telegram, inboundOnly, failing])
+    const reloadedOverview = await managerReloaded.overview()
+    expect(reloadedOverview.defaultChannelId).toBe('telegram')
+    expect(reloadedOverview.effectiveDefaultChannelId).toBe('telegram')
+
+    const defaultSend = await managerReloaded.send({ text: '发给默认渠道' })
+    expect(defaultSend.results).toEqual([{ channelId: 'telegram', ok: true, clientId: 'telegram-msg-1' }])
+
+    // 3. Configured default offline -> falls back to first connected outbound channel for 'default'
+    telegram.setStatus({ state: 'unbound' })
+    const fallbackOverview = await managerReloaded.overview()
+    expect(fallbackOverview.defaultChannelId).toBe('telegram')
+    expect(fallbackOverview.effectiveDefaultChannelId).toBe('wechat')
+
+    const fallbackSend = await managerReloaded.send({ text: '回退消息' })
+    expect(fallbackSend.results).toEqual([{ channelId: 'wechat', ok: true, clientId: 'wechat-msg-2' }])
+
+    // 4. Explicit target does NOT fall back when offline
+    const explicitOffline = await managerReloaded.send({ target: 'telegram', text: '定向给离线渠道' })
+    expect(explicitOffline).toEqual({
+      ok: false,
+      allSucceeded: false,
+      results: [{ channelId: 'telegram', ok: false, error: '该渠道当前未连接。' }]
+    })
+
+    // 5. Explicit multi-target isolates per-channel failure
+    const multiSend = await managerReloaded.send({ target: ['wechat', 'feishu'], text: '多渠道测试' })
+    expect(multiSend.ok).toBe(true)
+    expect(multiSend.allSucceeded).toBe(false)
+    expect(multiSend.results).toEqual([
+      { channelId: 'wechat', ok: true, clientId: 'wechat-msg-3' },
+      { channelId: 'feishu', ok: false, error: '飞书 webhook 超时' }
+    ])
+
+    // 6. Broadcast sends to all connected outbound channels and skips disconnected/inbound-only
+    telegram.setStatus({ state: 'connected' })
+    const broadcast = await managerReloaded.send({ target: 'all', text: '广播消息' })
+    expect(broadcast.ok).toBe(true)
+    expect(broadcast.allSucceeded).toBe(false)
+    expect(broadcast.results.map(r => r.channelId)).toEqual(['wechat', 'telegram', 'feishu'])
+    expect(inboundOnly.sent).toEqual([])
+
+    // 7. No connected outbound channels at all
+    wechat.setStatus({ state: 'unbound' })
+    telegram.setStatus({ state: 'unbound' })
+    failing.setStatus({ state: 'error', message: 'disconnected' })
+    const noneConnected = await managerReloaded.send({ text: '无渠道在线' })
+    expect(noneConnected.ok).toBe(false)
+    expect(noneConnected.results[0]?.ok).toBe(false)
+
+    await managerReloaded.close()
+    await manager.close()
+  } finally {
+    resetSqliteClient()
+    if (previousDb === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = previousDb
+    await rm(directory, { recursive: true, force: true })
+  }
+})

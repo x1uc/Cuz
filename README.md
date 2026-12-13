@@ -1,16 +1,22 @@
 # Nuxt Minimal Starter
 
-## 微信消息渠道
+## 底层 IM 消息渠道
 
-启动工作台后，在侧栏打开「微信」，点「扫码绑定」。用自己的微信扫码并确认。如果手机显示验证码，在工作台页面输入。
+启动工作台后，在侧栏底部点击「消息渠道」（`/channels`），选择「微信」并点「扫码绑定」，用自己的微信扫码并确认。如果手机显示验证码，在工作台页面输入。绑定后可随时在页面中发送测试消息、设置默认推送渠道或解除绑定。
 
-绑定后，给微信里的 ClawBot 发一条私聊消息，例如「今天有什么任务？」。工作台会启动 Pi 的非交互模式处理这条消息，并把回复发到微信。微信收发随工作台启动和停止，重启后会自动载入已保存的凭据。微信会话失效时，在「微信」页面重新扫码。
+绑定后，给微信里的 ClawBot 发一条私聊消息，例如「今天有什么任务？」。工作台会启动 Pi 的非交互模式处理这条消息，并把回复发到微信。消息渠道随工作台启动和停止，重启后会自动载入已保存的凭据。微信会话失效时，在「消息渠道」页面重新扫码即可。
 
-微信凭据保存在工作台 SQLite 的 `wechat_credentials` 表。消息、轮询游标和凭据默认都在 `data/app.db`。工作台启动时会自动迁移旧版凭据文件，并在确认数据库记录一致后清理旧文件。
+渠道账号凭据、默认推送配置、轮询游标与消息记录统一保存在工作台 SQLite（默认 `data/app.db`）的 `channel_accounts`、`channel_settings`、`channel_cursors` 和 `channel_messages` 表中。
 
 运行工作台的用户需要安装支持内置 MCP 的 Pi，并配置默认模型及其认证。工作台优先使用 `~/.local/bin/pi`，也支持从 `PATH` 查找，或通过 `WORKBENCH_PI_EXECUTABLE` 指定。Pi 默认连接同一工作台端口上的 `/api/mcp`，可以用 `WORKBENCH_MCP_URL` 覆盖地址。每条消息启动一次 Pi，并仅启用工作台的 MCP 工具。
 
-其他聊天渠道可以实现 `channels/types.ts` 中的 `MessageChannel`，复用消息存储和 Pi 处理函数。
+### 插件主动发送消息与扩展新平台
+
+- **工具插件主动发消息**：工作台服务端插件（`tools/*/server/**`）可直接调用 Nitro 自动导入的 `sendChannelMessage({ text, target, dedupeKey })`（定义于 `server/utils/channels.ts`）：
+  - `target` 省略或传 `'default'`：发送至用户配置的默认推送渠道（未配置或离线时自动回退到首个已连接渠道）；
+  - `target: 'wechat'` 或 `['wechat', 'telegram']`：严格定向发送；
+  - `target: 'all'`：并发广播至所有已连接且支持主动推送的渠道。
+- **扩展飞书 / Telegram / Discord 等平台**：在 `channels/providers/<platform>/` 下实现 `channels/types.ts` 中的 `ChannelDriver`（入站长轮询可复用 `channels/worker.ts`、`channels/store.ts` 与 `channels/pi.ts`），随后在 `channels/registry.ts` 中注册即可自动接入管理页面与主动推送路由。
 
 Look at the [Nuxt documentation](https://nuxt.com/docs/getting-started/introduction) to learn more.
 
