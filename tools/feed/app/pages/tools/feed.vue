@@ -854,20 +854,31 @@ onBeforeUnmount(() => {
         :aria-label="lightboxImage.originalName"
         @click.self="lightboxState = null"
       >
+        <template v-if="lightboxState.images.length > 1">
+          <button
+            v-for="direction in [-1, 1]"
+            :key="direction"
+            type="button"
+            class="xf-lightbox-arrow"
+            :class="direction < 0 ? 'is-prev' : 'is-next'"
+            :aria-label="direction < 0 ? '上一张' : '下一张'"
+            @click="stepLightbox(direction)"
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path :d="direction < 0 ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7'" />
+            </svg>
+          </button>
+        </template>
         <div class="xf-lightbox-frame">
           <img :src="lightboxImage.url" :alt="lightboxImage.originalName" class="xf-lightbox-img">
           <div class="xf-lightbox-bar">
-            <span class="xf-lightbox-name">
+            <span class="xf-lightbox-name" aria-live="polite">
               <template v-if="lightboxState.images.length > 1">
                 {{ lightboxState.index + 1 }} / {{ lightboxState.images.length }} ·
               </template>
               {{ lightboxImage.originalName }}
             </span>
             <div class="xf-lightbox-actions">
-              <template v-if="lightboxState.images.length > 1">
-                <button type="button" class="xf-lightbox-btn" @click="stepLightbox(-1)">上一张</button>
-                <button type="button" class="xf-lightbox-btn" @click="stepLightbox(1)">下一张</button>
-              </template>
               <a :href="lightboxImage.downloadUrl" class="xf-lightbox-btn">下载原图</a>
               <button type="button" class="xf-lightbox-btn" @click="lightboxState = null">关闭</button>
             </div>
@@ -1373,7 +1384,25 @@ onBeforeUnmount(() => {
 }
 
 .xf-image-grid.is-multi {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  container-type: inline-size;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(min(43%, 160px), 1fr);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+
+.xf-image-grid.is-multi .xf-image-cell {
+  min-width: 0;
+  height: clamp(150px, 39cqi, 260px);
+  scroll-snap-align: start;
+  cursor: zoom-in;
+}
+
+.xf-image-cell:focus-visible {
+  outline: 2px solid var(--wb-accent);
+  outline-offset: -3px;
 }
 
 .xf-image-cell {
@@ -1397,7 +1426,8 @@ onBeforeUnmount(() => {
 }
 
 .xf-image-grid.is-multi .xf-image-el {
-  max-height: 640px;
+  height: 100%;
+  object-fit: cover;
 }
 
 .xf-video-box {
@@ -1746,6 +1776,28 @@ onBeforeUnmount(() => {
   justify-content: center;
   padding: 24px;
 }
+
+.xf-lightbox-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 25%);
+  border-radius: 50%;
+  background: rgb(0 0 0 / 60%);
+  color: white;
+  cursor: pointer;
+}
+
+.xf-lightbox-arrow.is-prev { left: clamp(6px, 2vw, 32px); }
+.xf-lightbox-arrow.is-next { right: clamp(6px, 2vw, 32px); }
+.xf-lightbox-arrow:hover { background: rgb(0 0 0 / 90%); }
+.xf-lightbox-arrow:focus-visible { outline: 2px solid white; }
 
 .xf-lightbox-frame {
   max-width: 92vw;
