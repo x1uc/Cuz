@@ -38,6 +38,7 @@ function formatAsMarkdown(items: SerializedFeedPost[]): string {
       if (post.content) {
         lines.push('', post.content)
       }
+      if (post.userComment) lines.push('', '我的评论', post.userComment)
       if (post.aiInsight) {
         const meta = [post.aiInsightModel, post.aiInsightAt].filter(Boolean).join(' · ')
         lines.push('', `AI 见解${meta ? ` (${meta})` : ''}:`, post.aiInsight)
@@ -136,6 +137,7 @@ export default defineEventHandler(async (event) => {
     const searchCondition = matchedPostIds.length > 0
       ? or(
           like(feedPosts.content, pattern),
+          like(feedPosts.userComment, pattern),
           like(feedPosts.aiInsight, pattern),
           like(feedPosts.authorName, pattern),
           like(feedPosts.authorHandle, pattern),
@@ -143,6 +145,7 @@ export default defineEventHandler(async (event) => {
         )
       : or(
           like(feedPosts.content, pattern),
+          like(feedPosts.userComment, pattern),
           like(feedPosts.aiInsight, pattern),
           like(feedPosts.authorName, pattern),
           like(feedPosts.authorHandle, pattern)

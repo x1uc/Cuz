@@ -19,6 +19,7 @@ interface FeedAttachment {
 interface FeedPost {
   id: string
   content: string
+  userComment: string | null
   source: string
   sourceRef: string | null
   sourceUrl: string | null
@@ -95,9 +96,11 @@ const showInsightDraft = ref(false)
 const draftInsight = ref('')
 const draftInsightModel = ref('claude-sonnet-4')
 
+const hasInsight = (post: FeedPost) => Boolean(post.aiInsight)
+
 const activeInsightPost = computed(() => {
   if (!activeInsightPostId.value) return null
-  return items.value.find((item) => item.id === activeInsightPostId.value && Boolean(item.aiInsight)) ?? null
+  return items.value.find((item) => item.id === activeInsightPostId.value && hasInsight(item)) ?? null
 })
 
 watch(activeInsightPost, (post) => {
@@ -108,7 +111,7 @@ const isInsightOpen = computed(() => Boolean(activeInsightPost.value))
 const displayInsightPost = computed(() => activeInsightPost.value ?? cachedInsightPost.value)
 
 const toggleInsight = (post: FeedPost) => {
-  if (!post.aiInsight) return
+  if (!hasInsight(post)) return
   activeInsightPostId.value = activeInsightPostId.value === post.id ? null : post.id
 }
 
@@ -380,6 +383,9 @@ const defaultSourceHandle = (source: string): string => {
   return '@me'
 }
 
+const originalTime = (post: FeedPost) =>
+  post.userComment && typeof post.metadata?.tweetedAt === 'string' ? post.metadata.tweetedAt : post.publishedAt
+
 const authorInfo = (post: FeedPost): { name: string; handle: string; avatar: string } => {
   return {
     name: post.authorName || '我',
@@ -629,13 +635,15 @@ onBeforeUnmount(() => {
             class="xf-post"
             :class="{ 'is-insight-open': activeInsightPostId === post.id }"
           >
-            <div class="xf-avatar">
-              <img
-                :src="authorInfo(post).avatar"
-                :alt="authorInfo(post).name"
-                class="xf-avatar-img"
-                @error="onAvatarError"
-              >
+            <div :class="{ 'xf-thread-line': post.userComment }">
+              <div class="xf-avatar">
+                <img
+                  :src="authorInfo(post).avatar"
+                  :alt="authorInfo(post).name"
+                  class="xf-avatar-img"
+                  @error="onAvatarError"
+                >
+              </div>
             </div>
 
             <div class="xf-post-body">
@@ -644,11 +652,11 @@ onBeforeUnmount(() => {
                   <span class="xf-author-name">{{ authorInfo(post).name }}</span>
                   <span class="xf-author-handle">{{ authorInfo(post).handle }}</span>
                   <time
-                    :datetime="post.publishedAt"
+                    :datetime="originalTime(post)"
                     :title="`添加于 ${formatExactTime(post.publishedAt)}`"
                     class="xf-post-time"
                   >
-                    {{ formatTime(post.publishedAt) }}
+                    {{ formatTime(originalTime(post)) }}
                   </time>
                   <span v-if="post.isPinned" class="xf-pinned-tag">置顶</span>
                 </div>
@@ -671,7 +679,7 @@ onBeforeUnmount(() => {
                   </a>
 
                   <button
-                    v-if="post.aiInsight"
+                    v-if="hasInsight(post)"
                     type="button"
                     class="xf-post-icon-btn"
                     :class="{ 'is-active': activeInsightPostId === post.id }"
@@ -689,8 +697,8 @@ onBeforeUnmount(() => {
                     v-if="!edits[post.id]"
                     type="button"
                     class="xf-post-icon-btn"
-                    title="编辑正文"
-                    aria-label="编辑正文"
+                    :title="post.userComment ? '编辑原帖正文' : '编辑正文'"
+                    :aria-label="post.userComment ? '编辑原帖正文' : '编辑正文'"
                     @click="edits[post.id] = { text: post.content, saving: false, error: '' }"
                   >
                     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
@@ -831,6 +839,19 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
+
+            <template v-if="post.userComment">
+              <div class="xf-avatar">
+                <img :src="USER_AVATAR" alt="我的头像" class="xf-avatar-img">
+              </div>
+              <div class="xf-post-body xf-reply">
+                <div class="xf-post-identity">
+                  <span class="xf-author-name">我</span>
+                  <span class="xf-author-handle">@me</span>
+                </div>
+                <div class="xf-post-text">{{ post.userComment }}</div>
+              </div>
+            </template>
           </article>
 
           <div v-if="hasMore" class="xf-load-more">
@@ -874,11 +895,11 @@ onBeforeUnmount(() => {
 
         <div v-if="displayInsightPost" class="xf-insight-scroll">
           <dl class="xf-insight-meta">
-            <div class="xf-insight-meta-row">
+            <div v-if="displayInsightPost.aiInsight" class="xf-insight-meta-row">
               <dt>模型</dt>
               <dd class="xf-mono">{{ displayInsightPost.aiInsightModel || '未指定模型' }}</dd>
             </div>
-            <div class="xf-insight-meta-row">
+            <div v-if="displayInsightPost.aiInsight" class="xf-insight-meta-row">
               <dt>时间</dt>
               <dd class="xf-mono">{{ formatExactTime(displayInsightPost.aiInsightAt || displayInsightPost.publishedAt) }}</dd>
             </div>
@@ -901,8 +922,12 @@ onBeforeUnmount(() => {
             <p>{{ displayInsightPost.content }}</p>
           </div>
 
+          <div v-if="displayInsightPost.userComment" class="xf-insight-comment">
+            <strong>我的留言</strong>
+            <p>{{ displayInsightPost.userComment }}</p>
+          </div>
           <div class="xf-insight-body">
-            {{ displayInsightPost.aiInsight }}
+            {{ displayInsightPost.aiInsight || '暂无 AI 见解' }}
           </div>
         </div>
       </aside>
@@ -1319,8 +1344,9 @@ onBeforeUnmount(() => {
 }
 
 .xf-post {
-  display: flex;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 20px 14px;
   padding: 16px 18px 18px;
   border-bottom: 1px solid var(--wb-border);
   transition: background-color 100ms ease, box-shadow 160ms ease;
@@ -1436,6 +1462,24 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 8px;
+}
+
+.xf-thread-line {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.xf-thread-line::after {
+  content: '';
+  width: 2px;
+  flex: 1;
+  margin: 5px 0 -15px;
+  background: var(--wb-border-strong);
+}
+
+.xf-reply {
+  gap: 4px;
 }
 
 .xf-post-text {
@@ -1842,6 +1886,23 @@ onBeforeUnmount(() => {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.xf-insight-comment {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--wb-border);
+}
+
+.xf-insight-comment strong {
+  font-size: 13px;
+  color: var(--wb-muted);
+}
+
+.xf-insight-comment p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .xf-insight-body {

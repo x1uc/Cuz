@@ -166,6 +166,7 @@ export default defineEventHandler(async (event) => {
 
   const createdPost = {
     id: postId,
+    userComment: null,
     content,
     source,
     sourceRef,

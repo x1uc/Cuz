@@ -152,6 +152,7 @@ export function normalizeAuthorHandle(handle?: string | null): string | null {
 export interface SerializedFeedPost {
   id: string
   content: string
+  userComment: string | null
   source: string
   sourceRef: string | null
   sourceUrl: string | null
@@ -197,6 +198,7 @@ export function serializeFeedPost(post: FeedPostRow, attachments: FeedAttachment
   return {
     id: post.id,
     content: post.content,
+    userComment: post.userComment ?? null,
     source: post.source,
     sourceRef: post.sourceRef,
     sourceUrl: post.sourceUrl ?? null,

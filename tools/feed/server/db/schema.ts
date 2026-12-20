@@ -9,6 +9,7 @@ export const feedPosts = sqliteTable(
   {
     id: text('id').primaryKey(),
     content: text('content').notNull(),
+    userComment: text('user_comment'),
     source: text('source').notNull().default('web'),
     sourceRef: text('source_ref').unique(),
     sourceUrl: text('source_url'),
