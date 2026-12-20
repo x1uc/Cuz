@@ -287,6 +287,32 @@ const submitPost = async () => {
   }
 }
 
+const edits = reactive<Record<string, { text: string; saving: boolean; error: string }>>({})
+
+const saveContent = async (post: FeedPost) => {
+  const draft = edits[post.id]
+  if (!draft || draft.saving) return
+  const content = draft.text.trim()
+  if (!content && !post.attachments.length) {
+    draft.error = '纯文字帖子需要保留正文。'
+    return
+  }
+  draft.saving = true
+  draft.error = ''
+  try {
+    const { item } = await $fetch<{ item: FeedPost }>(`/api/feed/posts/${post.id}`, {
+      method: 'PATCH',
+      body: { content }
+    })
+    post.content = item.content
+    post.updatedAt = item.updatedAt
+    delete edits[post.id]
+  } catch {
+    draft.error = '保存失败，请重试。'
+    draft.saving = false
+  }
+}
+
 const togglePin = async (post: FeedPost) => {
   try {
     await $fetch(`/api/feed/posts/${post.id}`, {
@@ -660,6 +686,19 @@ onBeforeUnmount(() => {
                   </button>
 
                   <button
+                    v-if="!edits[post.id]"
+                    type="button"
+                    class="xf-post-icon-btn"
+                    title="编辑正文"
+                    aria-label="编辑正文"
+                    @click="edits[post.id] = { text: post.content, saving: false, error: '' }"
+                  >
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                      <path d="m4 16 13-13 4 4L8 20l-5 1zM14 6l4 4" />
+                    </svg>
+                  </button>
+
+                  <button
                     type="button"
                     class="xf-post-icon-btn"
                     :class="{ 'is-active': post.isPinned }"
@@ -690,7 +729,32 @@ onBeforeUnmount(() => {
                 </div>
               </header>
 
-              <div v-if="post.content" class="xf-post-text">{{ post.content }}</div>
+              <form
+                v-if="edits[post.id]"
+                class="xf-edit"
+                @submit.prevent="saveContent(post)"
+                @keydown.esc.stop="!edits[post.id].saving && delete edits[post.id]"
+              >
+                <textarea
+                  v-model="edits[post.id].text"
+                  class="xf-textarea"
+                  aria-label="帖子正文"
+                  placeholder="添加正文"
+                  rows="4"
+                  :readonly="edits[post.id].saving"
+                  @vue:mounted="({ el }) => el.focus()"
+                  @keydown.ctrl.enter.prevent="saveContent(post)"
+                  @keydown.meta.enter.prevent="saveContent(post)"
+                />
+                <p v-if="edits[post.id].error" class="xf-error" role="alert">{{ edits[post.id].error }}</p>
+                <div class="xf-edit-actions">
+                  <button type="button" class="xf-outline-btn" :disabled="edits[post.id].saving" @click="delete edits[post.id]">取消</button>
+                  <button type="submit" class="xf-post-btn" :disabled="edits[post.id].saving">
+                    {{ edits[post.id].saving ? '保存中…' : '保存' }}
+                  </button>
+                </div>
+              </form>
+              <div v-else-if="post.content" class="xf-post-text">{{ post.content }}</div>
 
               <!-- Images -->
               <div
@@ -1350,6 +1414,28 @@ onBeforeUnmount(() => {
 .xf-post-icon-btn.is-danger:hover {
   color: var(--wb-danger);
   border-color: var(--wb-danger-border);
+}
+
+.xf-edit .xf-textarea {
+  display: block;
+  field-sizing: content;
+  min-height: 90px;
+  max-height: 50vh;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--wb-border-strong);
+  background: var(--wb-surface);
+}
+
+.xf-edit .xf-textarea:focus {
+  border-color: var(--wb-accent);
+}
+
+.xf-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .xf-post-text {
