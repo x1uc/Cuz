@@ -40,6 +40,8 @@ function extractTurnImages(
   return images
 }
 
+const TASK_RULE_PREFIX = '【触发条件】仅当用户本次消息指令中包含 "task"（不区分大小写）时调用本工具；普通聊天或未包含 task 关键词时不要调用。'
+
 export default defineNitroPlugin(() => {
   registerMcpPlugin('board', (server) => {
     // 1. board_create
@@ -48,7 +50,7 @@ export default defineNitroPlugin(() => {
       {
         title: '新增看板任务',
         description:
-          '向个人任务看板新增一条待办卡片。当用户以 `task ...` 开头交代事项，或随口提到“接了一个活 / 待办 / 记一下别忘了”且没有指定具体 HH:mm 提醒时间或每周重复规则时，必须优先使用本工具（不要误放到 tasks_* 日程提醒）。支持 4 档优先级标签：xhigh=极高、high=高、medium=中（默认）、low=低（不着急/以后再做）。当前轮次消息附带的图片会自动关联到新卡片，仅在引用之前已回复消息的截图时传入 mediaId。',
+          `${TASK_RULE_PREFIX}向个人任务看板新增一条待办卡片。仅当用户指令包含 task（且没有指定具体 HH:mm 提醒时间或每周重复规则）时调用，不要误放到 tasks_* 日程提醒。支持 4 档优先级标签：xhigh=极高、high=高、medium=中（默认）、low=低（不着急/以后再做）。当前轮次消息附带的图片会自动关联到新卡片，仅在引用之前已回复消息的截图时传入 mediaId。`,
         inputSchema: {
           title: z.string().min(1).describe('任务标题'),
           notes: z.string().optional().describe('可选备注说明或上下文'),
@@ -118,7 +120,7 @@ export default defineNitroPlugin(() => {
       {
         title: '查看看板任务',
         description:
-          '查看个人任务看板中的卡片列表与各状态计数（返回 brd_... ID、优先级、创建时间及附件列表）。未完成任务按优先级降序（极高 > 高 > 中 > 低）+ 创建时间升序排列。默认仅返回未完成（todo）任务，传 includeDone: true 或 status: "done" 可查看已完成任务。',
+          `${TASK_RULE_PREFIX}查看个人任务看板中的卡片列表与各状态计数（返回 brd_... ID、优先级、创建时间及附件列表）。未完成任务按优先级降序（极高 > 高 > 中 > 低）+ 创建时间升序排列。默认仅返回未完成（todo）任务，传 includeDone: true 或 status: "done" 可查看已完成任务。`,
         inputSchema: {
           status: z.enum(['todo', 'done']).optional().describe('按状态筛选：todo / done'),
           priority: z
@@ -169,7 +171,7 @@ export default defineNitroPlugin(() => {
       {
         title: '更新看板任务',
         description:
-          '更新看板任务标题/备注、调整优先级（xhigh / high / medium / low）、在 todo（未完成）与 done（已完成）间切换状态，或将当前消息/历史 mediaId 中的截图补充附加到已有看板卡片。',
+          `${TASK_RULE_PREFIX}更新看板任务标题/备注、调整优先级（xhigh / high / medium / low）、在 todo（未完成）与 done（已完成）间切换状态，或将当前消息/历史 mediaId 中的截图补充附加到已有看板卡片。`,
         inputSchema: {
           id: z.string().min(1).describe('看板任务 ID，如 brd_xxxxxxxxxxxx'),
           title: z.string().min(1).optional().describe('新标题'),
@@ -262,7 +264,7 @@ export default defineNitroPlugin(() => {
       'board_delete',
       {
         title: '删除看板任务',
-        description: '永久删除一条看板任务（brd_xxx）及其关联图片附件。',
+        description: `${TASK_RULE_PREFIX}永久删除一条看板任务（brd_xxx）及其关联图片附件。`,
         inputSchema: {
           id: z.string().min(1).describe('看板任务 ID，如 brd_xxxxxxxxxxxx')
         }

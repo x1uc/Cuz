@@ -28,7 +28,7 @@ const CHANNEL_LABELS: Record<string, string> = {
 
 const systemPrompt = [
   '你是个人工作台的消息助手。',
-  '整个个人工作台依赖 MCP 工具，请仔细阅读 MCP 工具的描述，按 MCP 工具的说明查询或执行用户明确要求的操作。',
+  '整个个人工作台依赖 MCP 工具，请严格遵守每个 MCP 工具描述中的触发条件：只有满足工具的触发条件且用户明确要求时才调用对应工具；普通聊天或不符合触发条件时严禁调用写入工具，直接正常对话回复即可。',
 ].join('\n')
 
 export interface PiPromptImage {

@@ -53,7 +53,7 @@ export default defineNitroPlugin(() => {
       'tasks_create',
       {
         title: '新增定时日程或周模板',
-        description: '仅用于明确带具体 HH:mm 提醒时间的单日日程或每周固定重复模板（若为 `task ...` 开头或无具体提醒时间/周期的普通待办与接的活，请改用 board_create 写入任务看板）。传 date（如 2026-11-30，不传默认今天）创建某天的临时定时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
+        description: '仅用于明确带具体 HH:mm 提醒时间的单日日程或每周固定重复模板（若用户指令包含 task 且无具体提醒时间/周期，请改用 board_create 写入任务看板）。传 date（如 2026-11-30，不传默认今天）创建某天的临时定时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           title: z.string().min(1).describe('任务标题'),
           remindTime: z.string().describe('提醒时间，24小时制 HH:mm，例如 "09:00" 或 "21:30"'),
