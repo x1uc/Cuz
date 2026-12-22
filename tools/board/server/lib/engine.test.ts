@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { expect, setSystemTime, test } from 'bun:test'
 import { ensureSqlitePragmas, getSqliteClient, resetSqliteClient, useSqliteDb } from '../../../../server/utils/sqlite'
 import * as schema from '../db/schema'
+import * as engine from './engine'
 import {
   addBoardAttachments,
+  archiveBoardItem,
   BOARD_PRIORITIES,
   BOARD_PRIORITY_LABELS,
   BOARD_PRIORITY_RANK,
@@ -14,12 +16,11 @@ import {
   BOARD_STATUS_LABELS,
   BoardValidationError,
   createBoardItem,
-  deleteBoardAttachment,
-  deleteBoardItem,
   detectBoardImageMime,
   getBoardAttachmentBlob,
   getBoardCounts,
   listBoardItems,
+  listBoardProjects,
   MAX_BOARD_ATTACHMENT_BYTES,
   MAX_BOARD_ATTACHMENTS,
   updateBoardItem
@@ -55,7 +56,13 @@ async function withIsolatedBoardDb(
     db: ReturnType<typeof useSqliteDb<typeof schema>>,
     client: ReturnType<typeof getSqliteClient>
   ) => Promise<void>,
-  migrations: string[] = ['0000_init.sql', '0001_add_attachments.sql', '0002_add_priority.sql']
+  migrations: string[] = [
+    '0000_init.sql',
+    '0001_add_attachments.sql',
+    '0002_add_priority.sql',
+    '0003_archive_only.sql',
+    '0004_add_project.sql'
+  ]
 ): Promise<void> {
   const tempDir = mkdtempSync(join(tmpdir(), 'cuz-board-test-'))
   const dbPath = join(tempDir, 'board.db')
@@ -78,7 +85,7 @@ async function withIsolatedBoardDb(
   }
 }
 
-test('constants and detectBoardImageMime match spec', () => {
+test('constants, detectBoardImageMime, and archive-only exports match spec', () => {
   expect(BOARD_STATUSES).toEqual(['todo', 'done'])
   expect(BOARD_STATUS_LABELS).toEqual({
     todo: '未完成',
@@ -100,6 +107,10 @@ test('constants and detectBoardImageMime match spec', () => {
   expect(MAX_BOARD_ATTACHMENTS).toBe(8)
   expect(MAX_BOARD_ATTACHMENT_BYTES).toBe(20 * 1024 * 1024)
 
+  // Ensure no physical delete helpers remain
+  expect('deleteBoardItem' in engine).toBe(false)
+  expect('deleteBoardAttachment' in engine).toBe(false)
+
   expect(detectBoardImageMime(PNG_SAMPLE)).toBe('image/png')
   expect(detectBoardImageMime(JPEG_SAMPLE)).toBe('image/jpeg')
   expect(detectBoardImageMime(GIF_SAMPLE)).toBe('image/gif')
@@ -110,7 +121,7 @@ test('constants and detectBoardImageMime match spec', () => {
   expect(detectBoardImageMime(Buffer.from('RIFF1234WAVE', 'ascii'))).toBeNull()
 })
 
-test('createBoardItem defaults priority to medium and validates inputs', async () => {
+test('createBoardItem defaults priority to medium, isArchived to false, and validates inputs', async () => {
   await withIsolatedBoardDb(async (db) => {
     setSystemTime(new Date('2026-12-20T10:00:00.000Z'))
     const first = await createBoardItem(db, { title: '  第一个任务  ', notes: '  补充说明  ' })
@@ -119,6 +130,7 @@ test('createBoardItem defaults priority to medium and validates inputs', async (
     expect(first.notes).toBe('补充说明')
     expect(first.status).toBe('todo')
     expect(first.priority).toBe('medium')
+    expect(first.isArchived).toBe(false)
     expect(first.completedAt).toBeNull()
     expect(first.createdAt).toBe('2026-12-20T10:00:00.000Z')
     expect(first.updatedAt).toBe('2026-12-20T10:00:00.000Z')
@@ -134,6 +146,7 @@ test('createBoardItem defaults priority to medium and validates inputs', async (
     expect(urgentDone.notes).toBeNull()
     expect(urgentDone.priority).toBe('xhigh')
     expect(urgentDone.status).toBe('done')
+    expect(urgentDone.isArchived).toBe(false)
     expect(urgentDone.completedAt).toBe('2026-12-20T10:05:00.000Z')
 
     await expect(createBoardItem(db, { title: '   ' })).rejects.toBeInstanceOf(BoardValidationError)
@@ -144,7 +157,7 @@ test('createBoardItem defaults priority to medium and validates inputs', async (
       createBoardItem(db, { title: 'bad status', status: 'low' as schema.BoardStatus })
     ).rejects.toBeInstanceOf(BoardValidationError)
 
-    expect(await getBoardCounts(db)).toEqual({ todo: 1, done: 1 })
+    expect(await getBoardCounts(db)).toEqual({ todo: 1, done: 1, archived: 0 })
   })
 })
 
@@ -221,10 +234,13 @@ test('listBoardItems sorts todo by priority desc then createdAt ASC and supports
   })
 })
 
-test('updateBoardItem changes priority and status/completedAt cleanly and deletes items', async () => {
-  await withIsolatedBoardDb(async (db) => {
+test('updateBoardItem & archiveBoardItem preserve attachments/blobs and support restore', async () => {
+  await withIsolatedBoardDb(async (db, client) => {
     setSystemTime(new Date('2026-12-20T11:00:00.000Z'))
-    const itemA = await createBoardItem(db, { title: '任务 A' })
+    const itemA = await createBoardItem(db, {
+      title: '任务 A',
+      files: [{ filename: 'shot.png', data: PNG_SAMPLE }]
+    })
     setSystemTime(new Date('2026-12-20T11:01:00.000Z'))
     const itemB = await createBoardItem(db, { title: '任务 B', priority: 'high' })
 
@@ -267,14 +283,33 @@ test('updateBoardItem changes priority and status/completedAt cleanly and delete
       updateBoardItem(db, itemA.id, { priority: 'invalid' as schema.BoardPriority })
     ).rejects.toBeInstanceOf(BoardValidationError)
     expect(await updateBoardItem(db, 'brd_000000000000', { title: 'missing' })).toBeNull()
+    expect(await archiveBoardItem(db, 'brd_000000000000')).toBeNull()
 
-    expect(await deleteBoardItem(db, itemA.id)).toBe(true)
-    expect(await deleteBoardItem(db, itemA.id)).toBe(false)
-    expect(await getBoardCounts(db)).toEqual({ todo: 1, done: 0 })
+    // Archiving itemA hides it from default listBoardItems and counts it in archived
+    setSystemTime(new Date('2026-12-20T11:25:00.000Z'))
+    const archived = await archiveBoardItem(db, itemA.id)
+    expect(archived?.isArchived).toBe(true)
+    expect(archived?.attachments).toHaveLength(1)
+    expect((await listBoardItems(db)).map((i) => i.id)).toEqual([itemB.id])
+    expect(await getBoardCounts(db)).toEqual({ todo: 1, done: 0, archived: 1 })
+
+    // Visible when includeArchived: true, and blobs remain intact in SQLite
+    const withArchived = await listBoardItems(db, { includeArchived: true })
+    expect(withArchived.map((i) => i.id)).toEqual([itemB.id, itemA.id])
+    const remainingAtts = await client.execute('SELECT COUNT(*) AS cnt FROM board_attachments')
+    const remainingBlobs = await client.execute('SELECT COUNT(*) AS cnt FROM board_attachment_blobs')
+    expect(Number(remainingAtts.rows[0]?.cnt)).toBe(1)
+    expect(Number(remainingBlobs.rows[0]?.cnt)).toBe(1)
+
+    // Restorable via updateBoardItem(..., { isArchived: false })
+    const restored = await updateBoardItem(db, itemA.id, { isArchived: false })
+    expect(restored?.isArchived).toBe(false)
+    expect(await getBoardCounts(db)).toEqual({ todo: 2, done: 0, archived: 0 })
+    expect((await listBoardItems(db)).map((i) => i.id)).toEqual([itemB.id, itemA.id])
   })
 })
 
-test('0002_add_priority migration converts legacy status=low rows to status=todo and priority=low', async () => {
+test('0002_add_priority and 0003_archive_only migrations upgrade legacy rows cleanly', async () => {
   await withIsolatedBoardDb(
     async (db, client) => {
       const now = Date.now()
@@ -291,13 +326,14 @@ test('0002_add_priority migration converts legacy status=low rows to status=todo
         args: ['brd_333333333333', 'Legacy Done', null, 'done', 0, now, now, now]
       })
 
-      await applyMigrations(client, ['0002_add_priority.sql'])
+      await applyMigrations(client, ['0002_add_priority.sql', '0003_archive_only.sql', '0004_add_project.sql'])
 
       const items = await listBoardItems(db)
       const byId = new Map(items.map((item) => [item.id, item]))
 
       expect(byId.get('brd_111111111111')?.status).toBe('todo')
       expect(byId.get('brd_111111111111')?.priority).toBe('low')
+      expect(byId.get('brd_111111111111')?.isArchived).toBe(false)
       expect(byId.get('brd_222222222222')?.status).toBe('todo')
       expect(byId.get('brd_222222222222')?.priority).toBe('medium')
       expect(byId.get('brd_333333333333')?.status).toBe('done')
@@ -306,14 +342,14 @@ test('0002_add_priority migration converts legacy status=low rows to status=todo
       // Legacy Todo (medium) sorts ahead of Legacy Low (low)
       const active = await listBoardItems(db, { includeDone: false })
       expect(active.map((item) => item.id)).toEqual(['brd_222222222222', 'brd_111111111111'])
-      expect(await getBoardCounts(db)).toEqual({ todo: 2, done: 1 })
+      expect(await getBoardCounts(db)).toEqual({ todo: 2, done: 1, archived: 0 })
     },
     ['0000_init.sql', '0001_add_attachments.sql']
   )
 })
 
-test('image attachments validate magic bytes and limits, serialize in order, and cascade delete cleanly', async () => {
-  await withIsolatedBoardDb(async (db, client) => {
+test('image attachments validate magic bytes and limits, serialize in order, and fetch blobs cleanly', async () => {
+  await withIsolatedBoardDb(async (db) => {
     setSystemTime(new Date('2026-12-21T08:00:00.000Z'))
 
     // Invalid image during createBoardItem must fail BEFORE creating any card
@@ -405,18 +441,51 @@ test('image attachments validate magic bytes and limits, serialize in order, and
     expect(blobResult!.sizeBytes).toBe(PNG_SAMPLE.byteLength)
     expect(Buffer.compare(blobResult!.data, PNG_SAMPLE)).toBe(0)
     expect(await getBoardAttachmentBlob(db, 'batt_000000000000')).toBeNull()
+  })
+})
 
-    // deleteBoardAttachment deletes single attachment and cascades its blob
-    expect(await deleteBoardAttachment(db, firstAttId)).toBe(true)
-    expect(await deleteBoardAttachment(db, firstAttId)).toBe(false)
-    expect(await getBoardAttachmentBlob(db, firstAttId)).toBeNull()
-    expect((await listBoardItems(db))[0]!.attachments).toHaveLength(3)
+test('project tags can be created, updated, cleared, filtered, searched, and listed in recent order', async () => {
+  await withIsolatedBoardDb(async (db) => {
+    setSystemTime(new Date('2026-12-22T10:00:00.000Z'))
+    const a = await createBoardItem(db, {
+      title: '分享失败数据拉取补偿',
+      project: '  韩国版本  ',
+      priority: 'high'
+    })
+    expect(a.project).toBe('韩国版本')
 
-    // deleteBoardItem cascades remaining board_attachments and board_attachment_blobs
-    expect(await deleteBoardItem(db, card.id)).toBe(true)
-    const remainingAtts = await client.execute('SELECT COUNT(*) AS cnt FROM board_attachments')
-    const remainingBlobs = await client.execute('SELECT COUNT(*) AS cnt FROM board_attachment_blobs')
-    expect(Number(remainingAtts.rows[0]?.cnt)).toBe(0)
-    expect(Number(remainingBlobs.rows[0]?.cnt)).toBe(0)
+    setSystemTime(new Date('2026-12-22T10:05:00.000Z'))
+    const b = await createBoardItem(db, {
+      title: '客户端改时间功能添加',
+      project: '萝小海'
+    })
+    expect(b.project).toBe('萝小海')
+
+    setSystemTime(new Date('2026-12-22T10:10:00.000Z'))
+    const c = await createBoardItem(db, {
+      title: '无项目杂项任务'
+    })
+    expect(c.project).toBeNull()
+
+    // Projects listed in most-recently-updated order
+    expect(await listBoardProjects(db)).toEqual(['萝小海', '韩国版本'])
+
+    // Exact project filter
+    const krItems = await listBoardItems(db, { project: '韩国版本' })
+    expect(krItems.map((item) => item.id)).toEqual([a.id])
+
+    // Query searches project name too
+    const searchItems = await listBoardItems(db, { query: '萝小海' })
+    expect(searchItems.map((item) => item.id)).toEqual([b.id])
+
+    // Update project on a, making '韩国版本' most recent; clear on c stays null
+    setSystemTime(new Date('2026-12-22T10:15:00.000Z'))
+    const updatedA = await updateBoardItem(db, a.id, { project: '韩国版本', notes: '已补充' })
+    expect(updatedA?.project).toBe('韩国版本')
+    expect(await listBoardProjects(db)).toEqual(['韩国版本', '萝小海'])
+
+    const clearedB = await updateBoardItem(db, b.id, { project: null })
+    expect(clearedB?.project).toBeNull()
+    expect(await listBoardProjects(db)).toEqual(['韩国版本'])
   })
 })

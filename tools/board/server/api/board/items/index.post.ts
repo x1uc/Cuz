@@ -14,6 +14,7 @@ export default defineEventHandler(async (event) => {
 
   const contentType = getHeader(event, 'content-type') || ''
   let title = ''
+  let project: string | null = null
   let notes: string | null = null
   let rawStatus: unknown
   let rawPriority: unknown
@@ -35,6 +36,7 @@ export default defineEventHandler(async (event) => {
       } else if (part.name) {
         const value = part.data.toString('utf8')
         if (part.name === 'title') title = value.trim()
+        else if (part.name === 'project') project = value.trim() || null
         else if (part.name === 'notes') notes = value
         else if (part.name === 'status' && value.trim()) rawStatus = value.trim()
         else if (part.name === 'priority' && value.trim()) rawPriority = value.trim()
@@ -45,6 +47,10 @@ export default defineEventHandler(async (event) => {
     title = typeof body?.title === 'string' ? body.title.trim() : ''
     rawStatus = body?.status
     rawPriority = body?.priority
+    if (body?.project !== undefined && body.project !== null && typeof body.project !== 'string') {
+      throw createError({ statusCode: 400, statusMessage: '项目名称格式无效' })
+    }
+    project = typeof body?.project === 'string' ? body.project.trim() || null : null
     if (body?.notes !== undefined && body.notes !== null && typeof body.notes !== 'string') {
       throw createError({ statusCode: 400, statusMessage: '备注格式无效' })
     }
@@ -72,7 +78,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const item = await createBoardItem(db, { title, notes, priority, status, files })
+    const item = await createBoardItem(db, { title, project, notes, priority, status, files })
     setResponseStatus(event, 201)
     return { item }
   } catch (err) {

@@ -8,9 +8,11 @@ export const boardItems = sqliteTable(
   {
     id: text('id').primaryKey(),
     title: text('title').notNull(),
+    project: text('project'),
     notes: text('notes'),
     status: text('status').$type<BoardStatus>().notNull().default('todo'),
     priority: text('priority').$type<BoardPriority>().notNull().default('medium'),
+    isArchived: integer('is_archived', { mode: 'boolean' }).notNull().default(false),
     sortOrder: integer('sort_order').notNull().default(0),
     completedAt: integer('completed_at', { mode: 'timestamp_ms' }),
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),

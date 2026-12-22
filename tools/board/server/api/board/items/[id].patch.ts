@@ -21,6 +21,13 @@ export default defineEventHandler(async (event) => {
     patch.title = body.title
   }
 
+  if (body && 'project' in body) {
+    if (body.project !== null && body.project !== undefined && typeof body.project !== 'string') {
+      throw createError({ statusCode: 400, statusMessage: '项目名称格式无效' })
+    }
+    patch.project = typeof body.project === 'string' ? body.project : null
+  }
+
   if (body && 'notes' in body) {
     if (body.notes !== null && body.notes !== undefined && typeof body.notes !== 'string') {
       throw createError({ statusCode: 400, statusMessage: '备注格式无效' })
@@ -40,6 +47,13 @@ export default defineEventHandler(async (event) => {
       throw createError({ statusCode: 400, statusMessage: '无效的任务状态' })
     }
     patch.status = body.status as BoardStatus
+  }
+
+  if (body?.isArchived !== undefined) {
+    if (typeof body.isArchived !== 'boolean') {
+      throw createError({ statusCode: 400, statusMessage: 'isArchived 必须为布尔值' })
+    }
+    patch.isArchived = body.isArchived
   }
 
   const item = await updateBoardItem(db, id, patch)

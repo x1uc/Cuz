@@ -69,9 +69,11 @@ export interface SerializedBoardAttachment {
 export interface SerializedBoardItem {
   id: string
   title: string
+  project: string | null
   notes: string | null
   status: BoardStatus
   priority: BoardPriority
+  isArchived: boolean
   completedAt: string | null
   createdAt: string
   updatedAt: string
@@ -83,6 +85,7 @@ export type BoardItem = SerializedBoardItem
 export interface BoardCounts {
   todo: number
   done: number
+  archived: number
 }
 
 export interface BoardAttachmentInputFile {
@@ -180,9 +183,11 @@ export function serializeBoardItem(
   return {
     id: row.id,
     title: row.title,
+    project: row.project ?? null,
     notes: row.notes ?? null,
     status: row.status,
     priority: row.priority,
+    isArchived: Boolean(row.isArchived),
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -261,13 +266,40 @@ async function fetchAttachmentsForItem(
 }
 
 export async function getBoardCounts(db: BoardDb): Promise<BoardCounts> {
-  const rows = await db.select({ status: boardItems.status }).from(boardItems)
-  const counts: BoardCounts = { todo: 0, done: 0 }
+  const rows = await db
+    .select({ status: boardItems.status, isArchived: boardItems.isArchived })
+    .from(boardItems)
+  const counts: BoardCounts = { todo: 0, done: 0, archived: 0 }
   for (const row of rows) {
-    if (row.status === 'done') counts.done += 1
+    if (row.isArchived) counts.archived += 1
+    else if (row.status === 'done') counts.done += 1
     else counts.todo += 1
   }
   return counts
+}
+
+export async function listBoardProjects(db: BoardDb): Promise<string[]> {
+  const rows = await db
+    .select({ project: boardItems.project, updatedAt: boardItems.updatedAt })
+    .from(boardItems)
+
+  const latestByProject = new Map<string, number>()
+  for (const row of rows) {
+    const name = row.project?.trim()
+    if (!name) continue
+    const ts = row.updatedAt.getTime()
+    const prev = latestByProject.get(name)
+    if (prev === undefined || ts > prev) {
+      latestByProject.set(name, ts)
+    }
+  }
+
+  return Array.from(latestByProject.entries())
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1]
+      return a[0].localeCompare(b[0])
+    })
+    .map(([name]) => name)
 }
 
 export async function listBoardItems(
@@ -275,11 +307,14 @@ export async function listBoardItems(
   options: {
     status?: BoardStatus | BoardStatus[]
     priority?: BoardPriority | BoardPriority[]
+    project?: string | string[]
     query?: string
     includeDone?: boolean
+    includeArchived?: boolean
   } = {}
 ): Promise<SerializedBoardItem[]> {
   const includeDone = options.includeDone ?? true
+  const includeArchived = options.includeArchived ?? false
   const trimmedQuery = options.query?.trim().toLowerCase() ?? ''
 
   const statusFilter =
@@ -290,16 +325,26 @@ export async function listBoardItems(
     options.priority === undefined
       ? null
       : new Set(Array.isArray(options.priority) ? options.priority : [options.priority])
+  const projectList =
+    options.project === undefined
+      ? []
+      : (Array.isArray(options.project) ? options.project : [options.project])
+          .map((value) => value.trim())
+          .filter(Boolean)
+  const projectFilter = projectList.length > 0 ? new Set(projectList) : null
 
-  const rows =
-    statusFilter && statusFilter.size === 1
+  const rows = includeArchived
+    ? statusFilter && statusFilter.size === 1
       ? await db
           .select()
           .from(boardItems)
           .where(eq(boardItems.status, Array.from(statusFilter)[0]!))
       : await db.select().from(boardItems)
+    : await db.select().from(boardItems).where(eq(boardItems.isArchived, false))
 
   const filtered = rows.filter((row) => {
+    if (!includeArchived && row.isArchived) return false
+
     if (statusFilter) {
       if (!statusFilter.has(row.status)) return false
     } else if (!includeDone && row.status === 'done') {
@@ -310,10 +355,16 @@ export async function listBoardItems(
       return false
     }
 
+    if (projectFilter) {
+      const rowProject = row.project?.trim() ?? ''
+      if (!rowProject || !projectFilter.has(rowProject)) return false
+    }
+
     if (trimmedQuery) {
       const titleMatch = row.title.toLowerCase().includes(trimmedQuery)
+      const projectMatch = (row.project ?? '').toLowerCase().includes(trimmedQuery)
       const notesMatch = (row.notes ?? '').toLowerCase().includes(trimmedQuery)
-      if (!titleMatch && !notesMatch) return false
+      if (!titleMatch && !projectMatch && !notesMatch) return false
     }
     return true
   })
@@ -342,6 +393,7 @@ export async function createBoardItem(
   db: BoardDb,
   input: {
     title: string
+    project?: string | null
     notes?: string | null
     priority?: BoardPriority
     status?: BoardStatus
@@ -366,6 +418,7 @@ export async function createBoardItem(
   // Validate images before touching the database so invalid uploads never leave orphaned cards
   const validatedFiles = input.files?.length ? validateBoardImageFiles(input.files, 0) : []
 
+  const project = input.project?.trim() || null
   const notes = input.notes?.trim() || null
   const now = new Date()
 
@@ -373,9 +426,11 @@ export async function createBoardItem(
     const itemRow: BoardItemRow = {
       id: generateBoardId(),
       title,
+      project,
       notes,
       status,
       priority,
+      isArchived: false,
       sortOrder: 0,
       completedAt: status === 'done' ? now : null,
       createdAt: now,
@@ -416,9 +471,11 @@ export async function updateBoardItem(
   id: string,
   patch: {
     title?: string
+    project?: string | null
     notes?: string | null
     priority?: BoardPriority
     status?: BoardStatus
+    isArchived?: boolean
   }
 ): Promise<SerializedBoardItem | null> {
   const existingRows = await db.select().from(boardItems).where(eq(boardItems.id, id)).limit(1)
@@ -434,6 +491,10 @@ export async function updateBoardItem(
     const trimmed = patch.title.trim()
     if (!trimmed) throw new BoardValidationError('任务标题不能为空', 400)
     updates.title = trimmed
+  }
+
+  if (patch.project !== undefined) {
+    updates.project = patch.project?.trim() || null
   }
 
   if (patch.notes !== undefined) {
@@ -457,6 +518,10 @@ export async function updateBoardItem(
     } else {
       updates.completedAt = null
     }
+  }
+
+  if (patch.isArchived !== undefined) {
+    updates.isArchived = patch.isArchived
   }
 
   await db.update(boardItems).set(updates).where(eq(boardItems.id, id))
@@ -548,34 +613,9 @@ export async function getBoardAttachmentBlob(
   }
 }
 
-export async function deleteBoardAttachment(db: BoardDb, attachmentId: string): Promise<boolean> {
-  const existing = await db
-    .select({ id: boardAttachments.id, itemId: boardAttachments.itemId })
-    .from(boardAttachments)
-    .where(eq(boardAttachments.id, attachmentId))
-    .limit(1)
-
-  const target = existing[0]
-  if (!target) return false
-
-  await db.transaction(async (tx) => {
-    await tx.delete(boardAttachments).where(eq(boardAttachments.id, attachmentId))
-    await tx
-      .update(boardItems)
-      .set({ updatedAt: new Date() })
-      .where(eq(boardItems.id, target.itemId))
-  })
-  return true
-}
-
-export async function deleteBoardItem(db: BoardDb, id: string): Promise<boolean> {
-  const existing = await db
-    .select({ id: boardItems.id })
-    .from(boardItems)
-    .where(eq(boardItems.id, id))
-    .limit(1)
-
-  if (!existing[0]) return false
-  await db.delete(boardItems).where(eq(boardItems.id, id))
-  return true
+export async function archiveBoardItem(
+  db: BoardDb,
+  id: string
+): Promise<SerializedBoardItem | null> {
+  return updateBoardItem(db, id, { isArchived: true })
 }

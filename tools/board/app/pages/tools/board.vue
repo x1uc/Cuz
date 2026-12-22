@@ -3,6 +3,7 @@ useHead({ title: '任务看板 - Workbench' })
 
 type BoardStatus = 'todo' | 'done'
 type BoardPriority = 'xhigh' | 'high' | 'medium' | 'low'
+type ViewTab = 'todo' | 'done' | 'archived'
 type PriorityFilter = 'all' | BoardPriority
 
 interface BoardAttachment {
@@ -19,9 +20,11 @@ interface BoardAttachment {
 interface BoardItem {
   id: string
   title: string
+  project: string | null
   notes: string | null
   status: BoardStatus
   priority: BoardPriority
+  isArchived: boolean
   completedAt: string | null
   createdAt: string
   updatedAt: string
@@ -33,30 +36,15 @@ interface BoardListResponse {
   counts: {
     todo: number
     done: number
+    archived: number
   }
-}
-
-interface PendingImage {
-  localId: string
-  file: File
-  previewUrl: string
-  name: string
+  projects?: string[]
 }
 
 interface PriorityOption {
   value: BoardPriority
   label: string
 }
-
-const MAX_BOARD_ATTACHMENTS = 8
-const MAX_BOARD_ATTACHMENT_BYTES = 20 * 1024 * 1024
-const ALLOWED_IMAGE_MIME = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp'
-])
-const ALLOWED_IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i
 
 const PRIORITIES: PriorityOption[] = [
   { value: 'xhigh', label: '极高' },
@@ -79,29 +67,39 @@ const PRIORITY_RANK: Record<BoardPriority, number> = {
   low: 3
 }
 
+const PROJECT_TONE_COUNT = 6
+
+const projectTone = (name: string): number => {
+  let h = 0
+  for (let i = 0; i < name.length; i += 1) {
+    h = ((h * 31) + name.charCodeAt(i)) >>> 0
+  }
+  return h % PROJECT_TONE_COUNT
+}
+
 const isValidPriority = (val: unknown): val is BoardPriority =>
   val === 'xhigh' || val === 'high' || val === 'medium' || val === 'low'
 
 const normalizeItem = (item: BoardItem): BoardItem => ({
   ...item,
+  project: typeof item.project === 'string' && item.project.trim() ? item.project.trim() : null,
   status: item.status === 'done' ? 'done' : 'todo',
   priority: isValidPriority(item.priority) ? item.priority : 'medium',
+  isArchived: Boolean(item.isArchived),
   attachments: Array.isArray(item.attachments) ? item.attachments : []
 })
 
-const sortBoardItems = (list: BoardItem[]): BoardItem[] => {
+const sortTabItems = (list: BoardItem[], tab: ViewTab): BoardItem[] => {
   return [...list].sort((a, b) => {
-    if (a.status !== b.status) {
-      return a.status === 'todo' ? -1 : 1
-    }
-    if (a.status === 'todo') {
+    if (tab === 'todo') {
       const rankDiff = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
       if (rankDiff !== 0) return rankDiff
       return Date.parse(a.createdAt) - Date.parse(b.createdAt)
     }
-    const aDone = Date.parse(a.completedAt || a.updatedAt)
-    const bDone = Date.parse(b.completedAt || b.updatedAt)
-    return bDone - aDone
+    if (tab === 'done') {
+      return Date.parse(b.completedAt || b.updatedAt) - Date.parse(a.completedAt || a.updatedAt)
+    }
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
   })
 }
 
@@ -110,36 +108,88 @@ const {
   pending: isLoading,
   error: fetchError,
   refresh: refreshBoard
-} = await useFetch<BoardListResponse>('/api/board/items')
+} = await useFetch<BoardListResponse>('/api/board/items', {
+  query: { includeArchived: 'true' }
+})
 
 const items = ref<BoardItem[]>([])
 const errorMsg = ref<string | null>(null)
-const searchQuery = ref('')
+const isRefreshing = ref(false)
+const activeTab = ref<ViewTab>('todo')
 const activePriorityFilter = ref<PriorityFilter>('all')
+const searchQuery = ref('')
+const mutatingIds = ref<Set<string>>(new Set())
 
-// Quick-add composer state
-const newTitle = ref('')
-const newNotes = ref('')
-const newPriority = ref<BoardPriority>('medium')
-const showNotesComposer = ref(false)
-const isAdding = ref(false)
-const pendingImages = ref<PendingImage[]>([])
-const isComposerFileDrop = ref(false)
-const composerFileInput = ref<HTMLInputElement | null>(null)
+// Right detail panel & secondary inspector edit state
+const detailItemId = ref<string | null>(null)
+const detailItem = computed<BoardItem | null>(() => {
+  if (!detailItemId.value) return null
+  return items.value.find((item) => item.id === detailItemId.value) ?? null
+})
+const draftTitle = ref('')
+const draftProject = ref('')
+const draftNotes = ref('')
+const draftPriority = ref<BoardPriority>('medium')
+const isSavingDetail = ref(false)
+const detailEditError = ref<string | null>(null)
 
-// Completed drawer state
-const isDoneDrawerOpen = ref(false)
-const doneSearchQuery = ref('')
+const knownProjects = computed<string[]>(() => {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const name of boardData.value?.projects ?? []) {
+    const trimmed = name.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      result.push(trimmed)
+    }
+  }
+  for (const item of items.value) {
+    const trimmed = item.project?.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      result.push(trimmed)
+    }
+  }
+  return result
+})
 
-// Inline edit state
-const editingId = ref<string | null>(null)
-const editTitle = ref('')
-const editNotes = ref('')
-const editPriority = ref<BoardPriority>('medium')
-const isSavingEdit = ref(false)
-const editTitleInput = ref<HTMLInputElement | HTMLInputElement[] | null>(null)
-const editFileInput = ref<HTMLInputElement | null>(null)
-const editUploadTargetItem = ref<BoardItem | null>(null)
+const syncDraftFromItem = (item: BoardItem | null) => {
+  if (!item) {
+    draftTitle.value = ''
+    draftProject.value = ''
+    draftNotes.value = ''
+    draftPriority.value = 'medium'
+    detailEditError.value = null
+    return
+  }
+  draftTitle.value = item.title
+  draftProject.value = item.project ?? ''
+  draftNotes.value = item.notes ?? ''
+  draftPriority.value = item.priority
+  detailEditError.value = null
+}
+
+const isDetailDirty = computed<boolean>(() => {
+  const cur = detailItem.value
+  if (!cur) return false
+  const cleanTitle = draftTitle.value.trim()
+  const cleanProject = draftProject.value.trim() || null
+  const cleanNotes = draftNotes.value.trim() || null
+  return (
+    cleanTitle !== cur.title ||
+    cleanProject !== (cur.project ?? null) ||
+    cleanNotes !== (cur.notes ?? null) ||
+    draftPriority.value !== cur.priority
+  )
+})
+
+watch(
+  detailItemId,
+  () => {
+    syncDraftFromItem(detailItem.value)
+  },
+  { immediate: true }
+)
 
 // Lightbox state
 const lightboxState = ref<{ images: BoardAttachment[]; index: number } | null>(null)
@@ -148,18 +198,11 @@ const lightboxImage = computed(() => {
   return lightboxState.value.images[lightboxState.value.index] ?? null
 })
 
-// External image drop & mutation tracking
-const fileDropTargetId = ref<string | null>(null)
-const mutatingIds = ref<Set<string>>(new Set())
-const uploadingCardIds = ref<Set<string>>(new Set())
-const deletingAttachmentIds = ref<Set<string>>(new Set())
-let localImageSeq = 0
-
 watch(
   boardData,
   (val) => {
     if (!val?.items) return
-    items.value = sortBoardItems(val.items.map(normalizeItem))
+    items.value = val.items.map(normalizeItem)
   },
   { immediate: true }
 )
@@ -167,18 +210,35 @@ watch(
 watch(
   fetchError,
   (err) => {
-    if (err) {
-      errorMsg.value = '加载看板任务失败，请稍后重试'
-    }
+    errorMsg.value = err ? '加载看板任务失败，请稍后重试' : null
   },
   { immediate: true }
 )
 
-const normalizedQuery = computed(() => searchQuery.value.trim().toLowerCase())
+const tabCounts = computed<Record<ViewTab, number>>(() => {
+  let todo = 0
+  let done = 0
+  let archived = 0
+  for (const item of items.value) {
+    if (item.isArchived) {
+      archived += 1
+    } else if (item.status === 'done') {
+      done += 1
+    } else {
+      todo += 1
+    }
+  }
+  return { todo, done, archived }
+})
 
-const allTodoItems = computed<BoardItem[]>(() =>
-  sortBoardItems(items.value.filter((item) => item.status === 'todo'))
-)
+const currentTabItems = computed<BoardItem[]>(() => {
+  const list = items.value.filter((item) => {
+    if (activeTab.value === 'archived') return item.isArchived
+    if (item.isArchived) return false
+    return item.status === activeTab.value
+  })
+  return sortTabItems(list, activeTab.value)
+})
 
 const priorityCounts = computed<Record<BoardPriority, number>>(() => {
   const counts: Record<BoardPriority, number> = {
@@ -187,39 +247,106 @@ const priorityCounts = computed<Record<BoardPriority, number>>(() => {
     medium: 0,
     low: 0
   }
-  for (const item of allTodoItems.value) {
+  for (const item of currentTabItems.value) {
     counts[item.priority] += 1
   }
   return counts
 })
 
-const filteredTodoItems = computed<BoardItem[]>(() => {
+const normalizedQuery = computed(() => searchQuery.value.trim().toLowerCase())
+
+const filteredItems = computed<BoardItem[]>(() => {
   const q = normalizedQuery.value
   const pf = activePriorityFilter.value
-  return allTodoItems.value.filter((item) => {
+  return currentTabItems.value.filter((item) => {
     if (pf !== 'all' && item.priority !== pf) return false
     if (q) {
       const inTitle = item.title.toLowerCase().includes(q)
+      const inProject = (item.project ?? '').toLowerCase().includes(q)
       const inNotes = (item.notes ?? '').toLowerCase().includes(q)
-      if (!inTitle && !inNotes) return false
+      if (!inTitle && !inProject && !inNotes) return false
     }
     return true
   })
 })
 
-const allDoneItems = computed<BoardItem[]>(() =>
-  sortBoardItems(items.value.filter((item) => item.status === 'done'))
-)
+const extractErrorMessage = (err: unknown, fallback: string): string => {
+  const data = (err as { data?: { statusMessage?: string; message?: string } })?.data
+  return data?.statusMessage || data?.message || fallback
+}
 
-const filteredDoneItems = computed<BoardItem[]>(() => {
-  const q = doneSearchQuery.value.trim().toLowerCase()
-  if (!q) return allDoneItems.value
-  return allDoneItems.value.filter((item) => {
-    const inTitle = item.title.toLowerCase().includes(q)
-    const inNotes = (item.notes ?? '').toLowerCase().includes(q)
-    return inTitle || inNotes
-  })
-})
+const handleRefresh = async () => {
+  if (isRefreshing.value) return
+  isRefreshing.value = true
+  errorMsg.value = null
+  try {
+    await refreshBoard()
+  } catch (err) {
+    errorMsg.value = extractErrorMessage(err, '刷新失败，请稍后重试')
+  } finally {
+    isRefreshing.value = false
+  }
+}
+
+const patchItem = async (
+  item: BoardItem,
+  patch: { status?: BoardStatus; isArchived?: boolean },
+  fallbackError: string
+) => {
+  if (mutatingIds.value.has(item.id)) return
+
+  errorMsg.value = null
+  const nextSet = new Set(mutatingIds.value)
+  nextSet.add(item.id)
+  mutatingIds.value = nextSet
+
+  const snapshot = items.value.map((cur) => ({ ...cur, attachments: [...cur.attachments] }))
+  const nowIso = new Date().toISOString()
+  const nextStatus = patch.status ?? item.status
+  const nextArchived = patch.isArchived ?? item.isArchived
+  const optimistic: BoardItem = {
+    ...item,
+    status: nextStatus,
+    isArchived: nextArchived,
+    completedAt:
+      patch.status !== undefined
+        ? nextStatus === 'done'
+          ? nowIso
+          : null
+        : item.completedAt,
+    updatedAt: nowIso
+  }
+
+  items.value = items.value.map((cur) => (cur.id === item.id ? optimistic : cur))
+
+  try {
+    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${item.id}`, {
+      method: 'PATCH',
+      body: patch
+    })
+    const updated = normalizeItem(res.item)
+    items.value = items.value.map((cur) => (cur.id === updated.id ? updated : cur))
+  } catch (err) {
+    items.value = snapshot
+    errorMsg.value = extractErrorMessage(err, fallbackError)
+  } finally {
+    const doneSet = new Set(mutatingIds.value)
+    doneSet.delete(item.id)
+    mutatingIds.value = doneSet
+  }
+}
+
+const completeItem = (item: BoardItem) =>
+  patchItem(item, { status: 'done' }, '标记完成失败')
+
+const reopenItem = (item: BoardItem) =>
+  patchItem(item, { status: 'todo' }, '重新打开任务失败')
+
+const archiveItem = (item: BoardItem) =>
+  patchItem(item, { isArchived: true }, '归档任务失败')
+
+const unarchiveItem = (item: BoardItem) =>
+  patchItem(item, { isArchived: false }, '取消归档失败')
 
 const formatShortTimestamp = (iso: string): string => {
   const dt = new Date(iso)
@@ -246,499 +373,77 @@ const formatFullTimestamp = (iso: string): string => {
   return `${y}-${m}-${d} ${hh}:${mm}`
 }
 
-const extractErrorMessage = (err: unknown, fallback: string): string => {
-  const data = (err as { data?: { statusMessage?: string; message?: string } })?.data
-  return data?.statusMessage || data?.message || fallback
+const openDetail = (item: BoardItem) => {
+  detailItemId.value = item.id
+  syncDraftFromItem(item)
 }
 
-// Image validation & clipboard extraction helpers
-const isSupportedImageFile = (file: File): boolean => {
-  if (file.type) {
-    return ALLOWED_IMAGE_MIME.has(file.type.toLowerCase())
+const closeDetail = () => {
+  detailItemId.value = null
+  detailEditError.value = null
+}
+
+const resetDetailDraft = () => {
+  syncDraftFromItem(detailItem.value)
+}
+
+const saveDetailEdit = async () => {
+  const target = detailItem.value
+  if (!target || isSavingDetail.value) return
+
+  const title = draftTitle.value.trim()
+  if (!title) {
+    detailEditError.value = '任务标题不能为空'
+    return
   }
-  return ALLOWED_IMAGE_EXT.test(file.name)
-}
+  const project = draftProject.value.trim() || null
+  const notes = draftNotes.value.trim() || null
+  const priority = draftPriority.value
 
-const validateImageBatch = (
-  incoming: File[],
-  existingCount: number
-): { valid: File[]; error: string | null } => {
-  const valid: File[] = []
-  const errors: string[] = []
-  let slotsLeft = Math.max(0, MAX_BOARD_ATTACHMENTS - existingCount)
-
-  for (const file of incoming) {
-    if (!isSupportedImageFile(file)) {
-      errors.push(`仅支持 PNG / JPEG / GIF / WebP 图片（${file.name || '未知文件'}）`)
-      continue
-    }
-    if (file.size > MAX_BOARD_ATTACHMENT_BYTES) {
-      errors.push(`图片「${file.name || '未命名'}」超过 20 MB 上限`)
-      continue
-    }
-    if (slotsLeft <= 0) {
-      errors.push(`每张任务卡最多附加 ${MAX_BOARD_ATTACHMENTS} 张图片`)
-      break
-    }
-    valid.push(file)
-    slotsLeft -= 1
+  if (
+    title === target.title &&
+    project === (target.project ?? null) &&
+    notes === (target.notes ?? null) &&
+    priority === target.priority
+  ) {
+    detailEditError.value = null
+    return
   }
 
-  return {
-    valid,
-    error: errors[0] ?? null
-  }
-}
-
-const extractClipboardImageFiles = (clipboardData: DataTransfer | null): File[] => {
-  if (!clipboardData) return []
-  const fromFiles = Array.from(clipboardData.files ?? []).filter((f) => isSupportedImageFile(f))
-  if (fromFiles.length > 0) return fromFiles
-
-  const fromItems: File[] = []
-  for (const item of Array.from(clipboardData.items ?? [])) {
-    if (item.kind === 'file' && item.type.startsWith('image/')) {
-      const f = item.getAsFile()
-      if (f) fromItems.push(f)
-    }
-  }
-  return fromItems
-}
-
-const hasDraggedFiles = (e: DragEvent): boolean => {
-  const types = Array.from(e.dataTransfer?.types ?? [])
-  return types.includes('Files')
-}
-
-// Composer image management
-const addPendingImages = (fileList: FileList | File[]) => {
-  const incoming = Array.from(fileList)
-  if (incoming.length === 0) return
-  const { valid, error } = validateImageBatch(incoming, pendingImages.value.length)
-  errorMsg.value = error
-  if (valid.length === 0) return
-
-  const added: PendingImage[] = valid.map((file, idx) => ({
-    localId: `pimg_${++localImageSeq}_${idx}`,
-    file,
-    previewUrl: URL.createObjectURL(file),
-    name: file.name || `image-${localImageSeq}.png`
-  }))
-  pendingImages.value = [...pendingImages.value, ...added]
-}
-
-const removePendingImage = (localId: string) => {
-  const target = pendingImages.value.find((entry) => entry.localId === localId)
-  if (target) {
-    URL.revokeObjectURL(target.previewUrl)
-  }
-  pendingImages.value = pendingImages.value.filter((entry) => entry.localId !== localId)
-}
-
-const clearPendingImages = () => {
-  for (const entry of pendingImages.value) {
-    URL.revokeObjectURL(entry.previewUrl)
-  }
-  pendingImages.value = []
-}
-
-const triggerComposerFileInput = () => {
-  composerFileInput.value?.click()
-}
-
-const onComposerFileSelect = (e: Event) => {
-  const input = e.target as HTMLInputElement
-  if (input.files && input.files.length > 0) {
-    addPendingImages(input.files)
-  }
-  input.value = ''
-}
-
-const onComposerPaste = (e: ClipboardEvent) => {
-  const imageFiles = extractClipboardImageFiles(e.clipboardData)
-  if (imageFiles.length === 0) return
-  e.preventDefault()
-  addPendingImages(imageFiles)
-}
-
-const onComposerDragOver = (e: DragEvent) => {
-  if (!hasDraggedFiles(e)) return
-  e.preventDefault()
-  e.stopPropagation()
-  if (e.dataTransfer) {
-    e.dataTransfer.dropEffect = 'copy'
-  }
-  isComposerFileDrop.value = true
-}
-
-const onComposerDragLeave = (e: DragEvent) => {
-  const el = e.currentTarget as HTMLElement | null
-  const related = e.relatedTarget as Node | null
-  if (el && related && el.contains(related)) return
-  isComposerFileDrop.value = false
-}
-
-const onComposerDrop = (e: DragEvent) => {
-  if (!hasDraggedFiles(e)) return
-  e.preventDefault()
-  e.stopPropagation()
-  isComposerFileDrop.value = false
-  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-    addPendingImages(e.dataTransfer.files)
-  }
-}
-
-const createItem = async () => {
-  const title = newTitle.value.trim()
-  if (!title || isAdding.value) return
-  isAdding.value = true
+  isSavingDetail.value = true
+  detailEditError.value = null
   errorMsg.value = null
 
-  const notes = newNotes.value.trim() || null
-  const priority = newPriority.value
-  const attachedFiles = pendingImages.value.map((entry) => entry.file)
-
   try {
-    let res: { item: BoardItem }
-    if (attachedFiles.length > 0) {
-      const formData = new FormData()
-      formData.append('title', title)
-      if (notes !== null) {
-        formData.append('notes', notes)
-      }
-      formData.append('priority', priority)
-      formData.append('status', 'todo')
-      for (const file of attachedFiles) {
-        formData.append('files', file)
-      }
-      res = await $fetch<{ item: BoardItem }>('/api/board/items', {
-        method: 'POST',
-        body: formData
-      })
-    } else {
-      res = await $fetch<{ item: BoardItem }>('/api/board/items', {
-        method: 'POST',
-        body: { title, notes, priority, status: 'todo' }
-      })
-    }
-
-    const created = normalizeItem(res.item)
-    items.value = sortBoardItems([created, ...items.value.filter((i) => i.id !== created.id)])
-    newTitle.value = ''
-    newNotes.value = ''
-    showNotesComposer.value = false
-    clearPendingImages()
-    if (activePriorityFilter.value !== 'all' && activePriorityFilter.value !== created.priority) {
-      activePriorityFilter.value = 'all'
-    }
-    await refreshBoard()
+    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${target.id}`, {
+      method: 'PATCH',
+      body: { title, project, notes, priority }
+    })
+    const updated = normalizeItem(res.item)
+    items.value = items.value.map((cur) => (cur.id === updated.id ? updated : cur))
+    syncDraftFromItem(updated)
   } catch (err) {
-    errorMsg.value = extractErrorMessage(err, '添加任务失败')
+    detailEditError.value = extractErrorMessage(err, '保存修改失败')
   } finally {
-    isAdding.value = false
+    isSavingDetail.value = false
   }
 }
 
-const onTitleKeydown = (e: KeyboardEvent) => {
-  if (e.isComposing) return
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    void createItem()
-  }
-}
-
-const onComposerNotesKeydown = (e: KeyboardEvent) => {
+const onDetailFieldKeydown = (e: KeyboardEvent) => {
   if (e.isComposing) return
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault()
-    void createItem()
-  }
-}
-
-// Existing card attachment upload & deletion
-const uploadAttachmentsToCard = async (item: BoardItem, fileList: FileList | File[]) => {
-  const incoming = Array.from(fileList)
-  if (incoming.length === 0) return
-
-  const existingCount = item.attachments?.length ?? 0
-  const { valid, error } = validateImageBatch(incoming, existingCount)
-  errorMsg.value = error
-  if (valid.length === 0) return
-
-  const nextSet = new Set(uploadingCardIds.value)
-  nextSet.add(item.id)
-  uploadingCardIds.value = nextSet
-
-  try {
-    const formData = new FormData()
-    for (const file of valid) {
-      formData.append('files', file)
-    }
-    const res = await $fetch<{ item: BoardItem; attachments: BoardAttachment[] }>(
-      `/api/board/items/${item.id}/attachments`,
-      {
-        method: 'POST',
-        body: formData
-      }
-    )
-    const updated = normalizeItem(res.item)
-    items.value = sortBoardItems(items.value.map((cur) => (cur.id === item.id ? updated : cur)))
-  } catch (err) {
-    errorMsg.value = extractErrorMessage(err, '上传图片失败')
-  } finally {
-    const doneSet = new Set(uploadingCardIds.value)
-    doneSet.delete(item.id)
-    uploadingCardIds.value = doneSet
-  }
-}
-
-const deleteAttachment = async (item: BoardItem, attachmentId: string) => {
-  if (deletingAttachmentIds.value.has(attachmentId)) return
-
-  errorMsg.value = null
-  const nextSet = new Set(deletingAttachmentIds.value)
-  nextSet.add(attachmentId)
-  deletingAttachmentIds.value = nextSet
-
-  const snapshot = items.value.map((cur) => ({
-    ...cur,
-    attachments: [...cur.attachments]
-  }))
-  items.value = items.value.map((cur) =>
-    cur.id === item.id
-      ? { ...cur, attachments: cur.attachments.filter((att) => att.id !== attachmentId) }
-      : cur
-  )
-
-  try {
-    await $fetch<{ ok: boolean; id: string }>(`/api/board/attachments/${attachmentId}`, {
-      method: 'DELETE'
-    })
-  } catch (err) {
-    items.value = snapshot
-    errorMsg.value = extractErrorMessage(err, '删除图片失败')
-  } finally {
-    const doneSet = new Set(deletingAttachmentIds.value)
-    doneSet.delete(attachmentId)
-    deletingAttachmentIds.value = doneSet
-  }
-}
-
-// Inline edit
-const startEdit = async (item: BoardItem) => {
-  if (editingId.value === item.id) return
-  editingId.value = item.id
-  editTitle.value = item.title
-  editNotes.value = item.notes ?? ''
-  editPriority.value = item.priority
-  await nextTick()
-  const el = Array.isArray(editTitleInput.value) ? editTitleInput.value[0] : editTitleInput.value
-  el?.focus()
-  el?.select()
-}
-
-const cancelEdit = () => {
-  editingId.value = null
-  editTitle.value = ''
-  editNotes.value = ''
-  editPriority.value = 'medium'
-}
-
-const saveEdit = async (item: BoardItem) => {
-  if (isSavingEdit.value) return
-  const title = editTitle.value.trim()
-  if (!title) {
-    errorMsg.value = '任务标题不能为空'
+    void saveDetailEdit()
     return
   }
-  const notes = editNotes.value.trim() || null
-  const priority = editPriority.value
-  if (title === item.title && notes === (item.notes ?? null) && priority === item.priority) {
-    cancelEdit()
-    return
-  }
-
-  isSavingEdit.value = true
-  errorMsg.value = null
-
-  try {
-    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${item.id}`, {
-      method: 'PATCH',
-      body: { title, notes, priority }
-    })
-    const updated = normalizeItem(res.item)
-    items.value = sortBoardItems(items.value.map((cur) => (cur.id === item.id ? updated : cur)))
-    cancelEdit()
-  } catch (err) {
-    errorMsg.value = extractErrorMessage(err, '保存修改失败')
-  } finally {
-    isSavingEdit.value = false
-  }
-}
-
-const onEditKeydown = (e: KeyboardEvent, item: BoardItem) => {
-  if (e.isComposing) return
   if (e.key === 'Escape') {
     e.preventDefault()
-    cancelEdit()
-    return
-  }
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-    e.preventDefault()
-    void saveEdit(item)
-  }
-}
-
-const onEditPaste = (e: ClipboardEvent, item: BoardItem) => {
-  const imageFiles = extractClipboardImageFiles(e.clipboardData)
-  if (imageFiles.length === 0) return
-  e.preventDefault()
-  void uploadAttachmentsToCard(item, imageFiles)
-}
-
-const triggerEditFileInput = (item: BoardItem) => {
-  if ((item.attachments?.length ?? 0) >= MAX_BOARD_ATTACHMENTS || uploadingCardIds.value.has(item.id)) {
-    return
-  }
-  editUploadTargetItem.value = item
-  editFileInput.value?.click()
-}
-
-const onEditFileSelect = (e: Event) => {
-  const input = e.target as HTMLInputElement
-  const target = editUploadTargetItem.value
-  editUploadTargetItem.value = null
-  if (target && input.files && input.files.length > 0) {
-    const current = items.value.find((i) => i.id === target.id) ?? target
-    void uploadAttachmentsToCard(current, input.files)
-  }
-  input.value = ''
-}
-
-// 1-click priority switching, status transitions & deletion
-const changePriority = async (item: BoardItem, nextPriority: BoardPriority) => {
-  if (item.priority === nextPriority || mutatingIds.value.has(item.id)) return
-
-  errorMsg.value = null
-  const nextSet = new Set(mutatingIds.value)
-  nextSet.add(item.id)
-  mutatingIds.value = nextSet
-
-  const snapshot = items.value.map((cur) => ({ ...cur, attachments: [...cur.attachments] }))
-  const optimistic: BoardItem = {
-    ...item,
-    priority: nextPriority,
-    updatedAt: new Date().toISOString()
-  }
-  items.value = sortBoardItems(items.value.map((cur) => (cur.id === item.id ? optimistic : cur)))
-
-  try {
-    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${item.id}`, {
-      method: 'PATCH',
-      body: { priority: nextPriority }
-    })
-    const updated = normalizeItem(res.item)
-    items.value = sortBoardItems(items.value.map((cur) => (cur.id === updated.id ? updated : cur)))
-  } catch (err) {
-    items.value = snapshot
-    errorMsg.value = extractErrorMessage(err, '更新优先级失败')
-  } finally {
-    const doneSet = new Set(mutatingIds.value)
-    doneSet.delete(item.id)
-    mutatingIds.value = doneSet
-  }
-}
-
-const moveStatus = async (item: BoardItem, targetStatus: BoardStatus) => {
-  if (item.status === targetStatus || mutatingIds.value.has(item.id)) return
-  if (editingId.value === item.id) cancelEdit()
-
-  errorMsg.value = null
-  const nextSet = new Set(mutatingIds.value)
-  nextSet.add(item.id)
-  mutatingIds.value = nextSet
-
-  const snapshot = items.value.map((cur) => ({ ...cur, attachments: [...cur.attachments] }))
-  const nowIso = new Date().toISOString()
-  const optimistic: BoardItem = {
-    ...item,
-    status: targetStatus,
-    completedAt: targetStatus === 'done' ? nowIso : null,
-    updatedAt: nowIso
-  }
-  items.value = sortBoardItems(items.value.map((cur) => (cur.id === item.id ? optimistic : cur)))
-
-  try {
-    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${item.id}`, {
-      method: 'PATCH',
-      body: { status: targetStatus }
-    })
-    const updated = normalizeItem(res.item)
-    items.value = sortBoardItems(items.value.map((cur) => (cur.id === updated.id ? updated : cur)))
-    await refreshBoard()
-  } catch (err) {
-    items.value = snapshot
-    errorMsg.value = extractErrorMessage(err, '更新任务状态失败')
-  } finally {
-    const doneSet = new Set(mutatingIds.value)
-    doneSet.delete(item.id)
-    mutatingIds.value = doneSet
-  }
-}
-
-const deleteItem = async (item: BoardItem) => {
-  if (mutatingIds.value.has(item.id)) return
-  if (editingId.value === item.id) cancelEdit()
-
-  errorMsg.value = null
-  const nextSet = new Set(mutatingIds.value)
-  nextSet.add(item.id)
-  mutatingIds.value = nextSet
-
-  const snapshot = items.value.map((cur) => ({ ...cur, attachments: [...cur.attachments] }))
-  items.value = items.value.filter((cur) => cur.id !== item.id)
-
-  try {
-    await $fetch<{ ok: boolean; id: string }>(`/api/board/items/${item.id}`, {
-      method: 'DELETE'
-    })
-  } catch (err) {
-    items.value = snapshot
-    errorMsg.value = extractErrorMessage(err, '删除任务失败')
-  } finally {
-    const doneSet = new Set(mutatingIds.value)
-    doneSet.delete(item.id)
-    mutatingIds.value = doneSet
-  }
-}
-
-// External image file drop onto cards
-const onCardFileDragOver = (e: DragEvent, item: BoardItem) => {
-  if (!hasDraggedFiles(e)) return
-  e.preventDefault()
-  e.stopPropagation()
-  if (e.dataTransfer) {
-    e.dataTransfer.dropEffect = 'copy'
-  }
-  fileDropTargetId.value = item.id
-}
-
-const onCardFileDragLeave = (e: DragEvent, itemId: string) => {
-  const cardEl = e.currentTarget as HTMLElement | null
-  const related = e.relatedTarget as Node | null
-  if (cardEl && related && cardEl.contains(related)) return
-  if (fileDropTargetId.value === itemId) {
-    fileDropTargetId.value = null
-  }
-}
-
-const onCardFileDrop = (e: DragEvent, item: BoardItem) => {
-  if (!hasDraggedFiles(e)) return
-  e.preventDefault()
-  e.stopPropagation()
-  fileDropTargetId.value = null
-  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-    void uploadAttachmentsToCard(item, e.dataTransfer.files)
+    e.stopPropagation()
+    if (isDetailDirty.value) {
+      resetDetailDraft()
+    } else {
+      closeDetail()
+    }
   }
 }
 
@@ -780,9 +485,13 @@ const onWindowKeydown = (e: KeyboardEvent) => {
     return
   }
 
-  if (isDoneDrawerOpen.value && e.key === 'Escape') {
+  if (detailItemId.value && e.key === 'Escape') {
     e.preventDefault()
-    isDoneDrawerOpen.value = false
+    if (isDetailDirty.value) {
+      resetDetailDraft()
+    } else {
+      closeDetail()
+    }
   }
 }
 
@@ -792,616 +501,723 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown)
-  clearPendingImages()
 })
 </script>
 
 <template>
-  <section
-    class="bd-viewport"
-    @dragover.prevent
-    @drop.prevent
-  >
-    <div class="bd-workspace">
-      <!-- Top Header -->
-      <header class="bd-topbar">
-        <div class="bd-topbar-left">
-          <h1>任务看板</h1>
-          <span class="bd-active-count">{{ allTodoItems.length }} 项未完成</span>
+  <section class="ln-viewport">
+    <!-- Top Header -->
+    <header class="ln-topbar">
+      <div class="ln-topbar-left">
+        <h1 class="ln-title">任务看板</h1>
+
+        <nav class="ln-view-tabs" role="tablist" aria-label="看板视图">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'todo'"
+            class="ln-view-tab"
+            :class="{ 'is-active': activeTab === 'todo' }"
+            @click="activeTab = 'todo'"
+          >
+            <svg class="ln-tab-icon is-todo" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.4 2.1" />
+            </svg>
+            <span>未完成</span>
+            <span class="ln-tab-count">{{ tabCounts.todo }}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'done'"
+            class="ln-view-tab"
+            :class="{ 'is-active': activeTab === 'done' }"
+            @click="activeTab = 'done'"
+          >
+            <svg class="ln-tab-icon is-done" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.4" />
+              <path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>已完成</span>
+            <span class="ln-tab-count">{{ tabCounts.done }}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'archived'"
+            class="ln-view-tab"
+            :class="{ 'is-active': activeTab === 'archived' }"
+            @click="activeTab = 'archived'"
+          >
+            <svg class="ln-tab-icon is-archived" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+              <path d="M6.4 8.5H9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>已归档</span>
+            <span class="ln-tab-count">{{ tabCounts.archived }}</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="ln-topbar-right">
+        <div class="ln-search-wrap">
+          <svg
+            class="ln-search-icon"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            aria-hidden="true"
+          >
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.7 10.7 3 3" stroke-linecap="round" />
+          </svg>
+          <input
+            v-model="searchQuery"
+            type="search"
+            class="ln-search-input"
+            placeholder="搜索任务、项目或备注..."
+            aria-label="搜索看板任务"
+            @keydown.esc="searchQuery = ''"
+          >
+          <button
+            v-if="searchQuery"
+            type="button"
+            class="ln-search-clear"
+            aria-label="清空搜索"
+            @click="searchQuery = ''"
+          >
+            ×
+          </button>
         </div>
 
-        <div class="bd-topbar-right">
-          <div class="bd-search-wrap">
+        <button
+          type="button"
+          class="ln-refresh-btn"
+          :class="{ 'is-spinning': isRefreshing }"
+          :disabled="isRefreshing || isLoading"
+          title="刷新看板"
+          aria-label="刷新看板"
+          @click="handleRefresh"
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3" stroke-linecap="round" />
+            <path d="M12.2 2.2V4.8H9.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Priority Filter Strip -->
+    <div class="ln-filter-bar">
+      <div class="ln-filter-inner">
+        <div class="ln-filter-group" role="tablist" aria-label="按优先级筛选">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activePriorityFilter === 'all'"
+            class="ln-filter-chip"
+            :class="{ 'is-active': activePriorityFilter === 'all' }"
+            @click="activePriorityFilter = 'all'"
+          >
+            <span>全部</span>
+            <span class="ln-chip-count">{{ currentTabItems.length }}</span>
+          </button>
+
+          <button
+            v-for="opt in PRIORITIES"
+            :key="opt.value"
+            type="button"
+            role="tab"
+            :aria-selected="activePriorityFilter === opt.value"
+            class="ln-filter-chip"
+            :class="[`is-${opt.value}`, { 'is-active': activePriorityFilter === opt.value }]"
+            @click="activePriorityFilter = opt.value"
+          >
+            <!-- Priority Signal SVG -->
             <svg
-              class="bd-search-icon"
-              viewBox="0 0 24 24"
+              v-if="opt.value === 'xhigh'"
+              class="ln-prio-svg is-xhigh"
+              viewBox="0 0 16 16"
               width="14"
               height="14"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="square"
               aria-hidden="true"
             >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
+              <rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor" />
+              <path d="M8 4.6V8.6" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" />
+              <circle cx="8" cy="11.2" r="0.95" fill="#FFFFFF" />
             </svg>
-            <input
-              v-model="searchQuery"
-              type="search"
-              class="bd-search-input"
-              placeholder="搜索标题或备注..."
-              aria-label="搜索看板任务"
-              @keydown.esc="searchQuery = ''"
+            <svg
+              v-else-if="opt.value === 'high'"
+              class="ln-prio-svg is-high"
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              aria-hidden="true"
             >
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="bd-search-clear"
-              aria-label="清空搜索"
-              @click="searchQuery = ''"
+              <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+              <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+              <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" />
+            </svg>
+            <svg
+              v-else-if="opt.value === 'medium'"
+              class="ln-prio-svg is-medium"
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              aria-hidden="true"
             >
-              ×
-            </button>
-          </div>
+              <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+              <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+              <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+            </svg>
+            <svg
+              v-else
+              class="ln-prio-svg is-low"
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              aria-hidden="true"
+            >
+              <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+              <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" opacity="0.22" />
+              <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+            </svg>
 
-          <button
-            type="button"
-            class="bd-done-trigger"
-            :class="{ 'is-open': isDoneDrawerOpen }"
-            :aria-expanded="isDoneDrawerOpen"
-            @click="isDoneDrawerOpen = true"
-          >
-            <span class="bd-done-dot" aria-hidden="true" />
-            <span>已完成</span>
-            <span class="bd-done-trigger-count">({{ allDoneItems.length }})</span>
+            <span>{{ opt.label }}</span>
+            <span class="ln-chip-count">{{ priorityCounts[opt.value] }}</span>
           </button>
         </div>
-      </header>
-
-      <!-- Quick-add Composer -->
-      <form
-        class="bd-composer"
-        :class="{ 'is-file-drop': isComposerFileDrop }"
-        @submit.prevent="createItem"
-        @paste="onComposerPaste"
-        @dragover="onComposerDragOver"
-        @dragleave="onComposerDragLeave"
-        @drop="onComposerDrop"
-      >
-        <div class="bd-composer-row">
-          <input
-            v-model="newTitle"
-            type="text"
-            class="bd-title-input"
-            placeholder="记下待办事项，Enter 立即添加（支持粘贴或拖入图片）..."
-            aria-label="新任务标题"
-            @keydown="onTitleKeydown"
-          >
-
-          <div class="bd-priority-selector" role="group" aria-label="选择任务优先级">
-            <button
-              v-for="opt in PRIORITIES"
-              :key="opt.value"
-              type="button"
-              class="bd-prio-opt"
-              :class="[`is-${opt.value}`, { 'is-active': newPriority === opt.value }]"
-              @click="newPriority = opt.value"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="bd-notes-toggle"
-            :class="{ 'is-open': pendingImages.length > 0 }"
-            :disabled="pendingImages.length >= MAX_BOARD_ATTACHMENTS"
-            @click="triggerComposerFileInput"
-          >
-            附图{{ pendingImages.length > 0 ? ` (${pendingImages.length})` : '' }}
-          </button>
-
-          <button
-            type="button"
-            class="bd-notes-toggle"
-            :class="{ 'is-open': showNotesComposer }"
-            :aria-expanded="showNotesComposer"
-            @click="showNotesComposer = !showNotesComposer"
-          >
-            {{ showNotesComposer ? '收起备注' : '+ 备注' }}
-          </button>
-
-          <button
-            type="submit"
-            class="bd-primary-btn"
-            :disabled="!newTitle.trim() || isAdding"
-          >
-            {{ isAdding ? '添加中' : '添加' }}
-          </button>
-        </div>
-
-        <input
-          ref="composerFileInput"
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp"
-          multiple
-          hidden
-          @change="onComposerFileSelect"
-        >
-
-        <div v-if="pendingImages.length > 0" class="bd-pending-strip">
-          <div
-            v-for="img in pendingImages"
-            :key="img.localId"
-            class="bd-pending-tile"
-          >
-            <img :src="img.previewUrl" :alt="img.name" class="bd-pending-img">
-            <button
-              type="button"
-              class="bd-thumb-remove"
-              :aria-label="`移除图片 ${img.name}`"
-              @click="removePendingImage(img.localId)"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-
-        <div v-if="showNotesComposer" class="bd-composer-notes-row">
-          <textarea
-            v-model="newNotes"
-            class="bd-notes-textarea"
-            rows="2"
-            placeholder="补充细节、链接或上下文（可选，Cmd/Ctrl + Enter 提交）"
-            aria-label="新任务备注"
-            @keydown="onComposerNotesKeydown"
-          />
-        </div>
-      </form>
-
-      <!-- Hidden file input shared by inline edit mode -->
-      <input
-        ref="editFileInput"
-        type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp"
-        multiple
-        hidden
-        @change="onEditFileSelect"
-      >
-
-      <!-- Error Banner -->
-      <div v-if="errorMsg" class="bd-error-banner" role="alert">
-        <span>{{ errorMsg }}</span>
-        <button
-          type="button"
-          class="bd-error-dismiss"
-          aria-label="关闭错误提示"
-          @click="errorMsg = null"
-        >
-          关闭
-        </button>
       </div>
+    </div>
 
-      <!-- Priority Filter Strip -->
-      <div class="bd-filter-strip" role="tablist" aria-label="按优先级筛选">
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activePriorityFilter === 'all'"
-          class="bd-filter-tab"
-          :class="{ 'is-active': activePriorityFilter === 'all' }"
-          @click="activePriorityFilter = 'all'"
-        >
-          <span>全部</span>
-          <span class="bd-filter-count">{{ allTodoItems.length }}</span>
-        </button>
+    <!-- Error Banner -->
+    <div v-if="errorMsg" class="ln-error-banner" role="alert">
+      <span>{{ errorMsg }}</span>
+      <button type="button" class="ln-error-close" @click="errorMsg = null">关闭</button>
+    </div>
 
-        <button
-          v-for="opt in PRIORITIES"
-          :key="opt.value"
-          type="button"
-          role="tab"
-          :aria-selected="activePriorityFilter === opt.value"
-          class="bd-filter-tab"
-          :class="[`is-${opt.value}`, { 'is-active': activePriorityFilter === opt.value }]"
-          @click="activePriorityFilter = opt.value"
-        >
-          <span>{{ opt.label }}</span>
-          <span class="bd-filter-count">{{ priorityCounts[opt.value] }}</span>
-        </button>
-      </div>
-
-      <!-- Single Focused Active Task List -->
-      <div class="bd-list-scroll">
-        <div v-if="isLoading && items.length === 0" class="bd-empty-state">
+    <!-- Issue List Canvas -->
+    <div class="ln-scroll-canvas">
+      <div class="ln-container">
+        <div v-if="isLoading && items.length === 0" class="ln-empty-panel">
           正在加载任务看板...
         </div>
 
-        <div v-else-if="filteredTodoItems.length === 0" class="bd-empty-state">
-          <p class="bd-empty-title">
+        <div v-else-if="filteredItems.length === 0" class="ln-empty-panel">
+          <p class="ln-empty-title">
             {{
               normalizedQuery || activePriorityFilter !== 'all'
-                ? '没有匹配的未完成任务'
-                : '当前没有未完成任务'
+                ? '没有匹配的任务'
+                : activeTab === 'todo'
+                  ? '暂无未完成任务'
+                  : activeTab === 'done'
+                    ? '暂无已完成任务'
+                    : '暂无已归档任务'
             }}
           </p>
-          <p class="bd-empty-desc">
+          <p class="ln-empty-desc">
             {{
               normalizedQuery || activePriorityFilter !== 'all'
-                ? '可清空搜索词或切换回「全部」查看所有待办事项。'
-                : '在上方输入事项并选择优先级（默认「中」），按 Enter 即可加入清单。'
+                ? '尝试清空搜索关键词或切换回「全部」筛选。'
+                : activeTab === 'todo'
+                  ? '可通过微信或 Telegram 发送带 task 的消息添加新任务。'
+                  : activeTab === 'done'
+                    ? '点击未完成任务右侧的「完成」按钮后，任务会出现在这里。'
+                    : '点击任务右侧的「归档」按钮后，任务会收纳到这里。'
             }}
           </p>
         </div>
 
-        <div v-else class="bd-list">
+        <div v-else class="ln-issue-surface">
           <article
-            v-for="item in filteredTodoItems"
+            v-for="item in filteredItems"
             :key="item.id"
-            class="bd-card"
-            :class="[
-              `is-p-${item.priority}`,
-              {
-                'is-editing': editingId === item.id,
-                'is-file-drop': fileDropTargetId === item.id
-              }
-            ]"
-            @dragover="onCardFileDragOver($event, item)"
-            @dragleave="onCardFileDragLeave($event, item.id)"
-            @drop="onCardFileDrop($event, item)"
+            class="ln-row"
+            :class="{
+              'is-selected': detailItemId === item.id,
+              'is-done': item.status === 'done' && !item.isArchived,
+              'is-archived': item.isArchived
+            }"
+            role="button"
+            tabindex="0"
+            @click="openDetail(item)"
+            @keydown.enter.self.prevent="openDetail(item)"
           >
-            <!-- Inline Edit Mode -->
-            <div v-if="editingId === item.id" class="bd-edit-box">
-              <div class="bd-edit-top">
-                <input
-                  ref="editTitleInput"
-                  v-model="editTitle"
-                  type="text"
-                  class="bd-edit-title"
-                  placeholder="任务标题"
-                  aria-label="编辑任务标题"
-                  @keydown="onEditKeydown($event, item)"
-                  @paste="onEditPaste($event, item)"
+            <!-- Left Generous-Hit-Target Completion Checkbox / Archived Marker -->
+            <button
+              v-if="activeTab === 'todo'"
+              type="button"
+              class="ln-check-btn"
+              :disabled="mutatingIds.has(item.id)"
+              title="标记完成"
+              aria-label="标记完成"
+              @click.stop="completeItem(item)"
+            >
+              <span class="ln-check-box" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+                  <path d="M3.8 8.3 6.7 11.2 12.2 5.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+            </button>
+
+            <button
+              v-else-if="activeTab === 'done'"
+              type="button"
+              class="ln-check-btn is-checked"
+              :disabled="mutatingIds.has(item.id)"
+              title="重新打开"
+              aria-label="重新打开"
+              @click.stop="reopenItem(item)"
+            >
+              <span class="ln-check-box" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+                  <path d="M3.8 8.3 6.7 11.2 12.2 5.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+            </button>
+
+            <span v-else class="ln-archived-marker" aria-hidden="true">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none">
+                <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                <path d="M6.4 8.5H9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+            </span>
+
+            <!-- Left / Middle Content -->
+            <div class="ln-row-main">
+              <div class="ln-row-top">
+                <!-- Priority signal (icon-only on row) -->
+                <span
+                  class="ln-prio-badge"
+                  :class="`is-${item.priority}`"
+                  :title="`优先级：${PRIORITY_LABEL[item.priority]}`"
+                  :aria-label="`优先级：${PRIORITY_LABEL[item.priority]}`"
                 >
-
-                <div class="bd-priority-selector" role="group" aria-label="编辑优先级">
-                  <button
-                    v-for="opt in PRIORITIES"
-                    :key="opt.value"
-                    type="button"
-                    class="bd-prio-opt"
-                    :class="[`is-${opt.value}`, { 'is-active': editPriority === opt.value }]"
-                    @click="editPriority = opt.value"
+                  <svg
+                    v-if="item.priority === 'xhigh'"
+                    class="ln-prio-svg is-xhigh"
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
                   >
-                    {{ opt.label }}
-                  </button>
-                </div>
-              </div>
+                    <rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor" />
+                    <path d="M8 4.6V8.6" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" />
+                    <circle cx="8" cy="11.2" r="0.95" fill="#FFFFFF" />
+                  </svg>
+                  <svg
+                    v-else-if="item.priority === 'high'"
+                    class="ln-prio-svg is-high"
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
+                  >
+                    <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                    <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+                    <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" />
+                  </svg>
+                  <svg
+                    v-else-if="item.priority === 'medium'"
+                    class="ln-prio-svg is-medium"
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
+                  >
+                    <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                    <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+                    <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+                  </svg>
+                  <svg
+                    v-else
+                    class="ln-prio-svg is-low"
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
+                  >
+                    <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                    <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" opacity="0.22" />
+                    <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+                  </svg>
+                </span>
 
-              <textarea
-                v-model="editNotes"
-                class="bd-edit-notes"
-                rows="3"
-                placeholder="备注（可选，支持 Cmd/Ctrl + V 粘贴图片）"
-                aria-label="编辑任务备注"
-                @keydown="onEditKeydown($event, item)"
-                @paste="onEditPaste($event, item)"
-              />
-
-              <div v-if="item.attachments.length > 0" class="bd-edit-thumbs">
-                <div
-                  v-for="(att, attIdx) in item.attachments"
-                  :key="att.id"
-                  class="bd-edit-thumb-tile"
+                <span
+                  v-if="item.project"
+                  class="ln-project-badge"
+                  :class="`is-tone-${projectTone(item.project)}`"
                 >
-                  <button
-                    type="button"
-                    class="bd-thumb-open"
-                    :aria-label="`查看大图 ${att.originalName}`"
-                    @click="openLightbox(item.attachments, attIdx)"
-                  >
-                    <img :src="att.url" :alt="att.originalName" class="bd-thumb-img">
-                  </button>
-                  <button
-                    type="button"
-                    class="bd-thumb-remove"
-                    :disabled="deletingAttachmentIds.has(att.id)"
-                    :aria-label="`删除图片 ${att.originalName}`"
-                    @click="deleteAttachment(item, att.id)"
-                  >
-                    ×
-                  </button>
-                </div>
+                  {{ item.project }}
+                </span>
+
+                <!-- Title -->
+                <h2 class="ln-row-title">{{ item.title }}</h2>
               </div>
 
-              <div class="bd-edit-actions">
-                <div class="bd-edit-left">
-                  <button
-                    type="button"
-                    class="bd-act-btn"
-                    :disabled="item.attachments.length >= MAX_BOARD_ATTACHMENTS || uploadingCardIds.has(item.id)"
-                    @click="triggerEditFileInput(item)"
-                  >
-                    {{ uploadingCardIds.has(item.id) ? '上传中...' : '添加图片' }}
-                  </button>
-                  <span class="bd-edit-hint">Cmd/Ctrl+Enter · Esc</span>
-                </div>
-                <div class="bd-edit-btns">
-                  <button
-                    type="button"
-                    class="bd-act-btn"
-                    :disabled="isSavingEdit"
-                    @click="cancelEdit"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    class="bd-act-btn is-primary"
-                    :disabled="!editTitle.trim() || isSavingEdit"
-                    @click="saveEdit(item)"
-                  >
-                    {{ isSavingEdit ? '保存中' : '保存' }}
-                  </button>
-                </div>
-              </div>
-            </div>
+              <!-- Notes Preview -->
+              <p v-if="item.notes" class="ln-row-notes">{{ item.notes }}</p>
 
-            <!-- Display Mode -->
-            <template v-else>
-              <div
-                class="bd-card-body"
-                role="button"
-                tabindex="0"
-                title="点击编辑标题、备注与图片"
-                @click="startEdit(item)"
-                @keydown.enter.self.prevent="startEdit(item)"
-              >
-                <div class="bd-card-head">
-                  <div class="bd-card-title-wrap">
-                    <span class="bd-prio-tag" :class="`is-${item.priority}`">
-                      {{ PRIORITY_LABEL[item.priority] }}
-                    </span>
-                    <p class="bd-card-title">{{ item.title }}</p>
-                  </div>
-
-                  <time
-                    class="bd-card-date"
-                    :datetime="item.createdAt"
-                    :title="`创建于 ${formatFullTimestamp(item.createdAt)}`"
-                  >
-                    {{ formatShortTimestamp(item.createdAt) }}
-                  </time>
-                </div>
-
-                <p v-if="item.notes" class="bd-card-notes">{{ item.notes }}</p>
-
-                <div v-if="item.attachments.length > 0" class="bd-card-thumbs">
+              <!-- Thumbnails & Timestamp -->
+              <div class="ln-row-meta">
+                <div v-if="item.attachments.length > 0" class="ln-thumb-strip">
                   <button
                     v-for="(att, idx) in item.attachments.slice(0, 3)"
                     :key="att.id"
                     type="button"
-                    class="bd-card-thumb-btn"
-                    :aria-label="`查看图片 ${att.originalName}`"
+                    class="ln-thumb-btn"
+                    :aria-label="`查看大图 ${att.originalName}`"
                     @click.stop="openLightbox(item.attachments, idx)"
                     @keydown.enter.stop.prevent="openLightbox(item.attachments, idx)"
                   >
                     <img
                       :src="att.url"
                       :alt="att.originalName"
-                      class="bd-card-thumb-img"
+                      class="ln-thumb-img"
                       loading="lazy"
                     >
                     <span
                       v-if="idx === 2 && item.attachments.length > 3"
-                      class="bd-card-thumb-more"
+                      class="ln-thumb-more"
                     >
                       +{{ item.attachments.length - 3 }}
                     </span>
                   </button>
                 </div>
+
+                <time
+                  class="ln-row-time"
+                  :datetime="activeTab === 'done' ? (item.completedAt || item.updatedAt) : item.createdAt"
+                  :title="`创建于 ${formatFullTimestamp(item.createdAt)}`"
+                >
+                  {{ formatShortTimestamp(activeTab === 'done' ? (item.completedAt || item.updatedAt) : item.createdAt) }}
+                </time>
               </div>
+            </div>
 
-              <footer class="bd-card-foot">
-                <div class="bd-card-foot-left">
-                  <div
-                    class="bd-inline-prio-group"
-                    role="group"
-                    aria-label="快速切换优先级"
-                    @click.stop
-                  >
-                    <button
-                      v-for="opt in PRIORITIES"
-                      :key="opt.value"
-                      type="button"
-                      class="bd-inline-prio-btn"
-                      :class="[`is-${opt.value}`, { 'is-current': item.priority === opt.value }]"
-                      :disabled="mutatingIds.has(item.id)"
-                      :aria-pressed="item.priority === opt.value"
-                      @click.stop="changePriority(item, opt.value)"
-                    >
-                      {{ opt.label }}
-                    </button>
-                  </div>
+            <!-- Right Side Quiet Archive / Restore Action -->
+            <div class="ln-row-actions" @click.stop>
+              <button
+                v-if="activeTab !== 'archived'"
+                type="button"
+                class="ln-row-action-btn"
+                :disabled="mutatingIds.has(item.id)"
+                @click.stop="archiveItem(item)"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M6.4 8.5H9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>归档</span>
+              </button>
 
-                  <span v-if="uploadingCardIds.has(item.id)" class="bd-card-uploading">
-                    上传图片中...
-                  </span>
-                </div>
-
-                <div class="bd-card-actions">
-                  <button
-                    type="button"
-                    class="bd-act-btn is-complete"
-                    :disabled="mutatingIds.has(item.id)"
-                    @click.stop="moveStatus(item, 'done')"
-                  >
-                    完成
-                  </button>
-                  <button
-                    type="button"
-                    class="bd-act-btn is-danger"
-                    :disabled="mutatingIds.has(item.id)"
-                    @click.stop="deleteItem(item)"
-                  >
-                    删除
-                  </button>
-                </div>
-              </footer>
-            </template>
+              <button
+                v-else
+                type="button"
+                class="ln-row-action-btn is-restore"
+                :disabled="mutatingIds.has(item.id)"
+                @click.stop="unarchiveItem(item)"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M8 11.2V7.4M6.3 9L8 7.3L9.7 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>取消归档</span>
+              </button>
+            </div>
           </article>
         </div>
       </div>
     </div>
 
-    <!-- Completed Drawer -->
+    <!-- Linear Right Detail Panel -->
     <Teleport to="body">
-      <Transition name="bd-drawer">
+      <Transition name="ln-drawer">
         <div
-          v-if="isDoneDrawerOpen"
-          class="bd-drawer-backdrop"
+          v-if="detailItem"
+          class="ln-detail-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="已完成任务"
-          @click.self="isDoneDrawerOpen = false"
+          :aria-label="detailItem.title"
+          @click.self="closeDetail"
         >
-          <aside class="bd-drawer-panel">
-            <header class="bd-drawer-head">
-              <div class="bd-drawer-title-group">
-                <h2 class="bd-drawer-title">已完成</h2>
-                <span class="bd-filter-count">{{ allDoneItems.length }}</span>
+          <aside class="ln-detail-panel">
+            <header class="ln-detail-head">
+              <div class="ln-detail-id-row">
+                <span class="ln-detail-status-pill" :class="detailItem.isArchived ? 'is-archived' : `is-${detailItem.status}`">
+                  {{ detailItem.isArchived ? '已归档' : detailItem.status === 'done' ? '已完成' : '未完成' }}
+                </span>
               </div>
+
               <button
                 type="button"
-                class="bd-act-btn"
-                aria-label="关闭已完成抽屉"
-                @click="isDoneDrawerOpen = false"
+                class="ln-detail-close"
+                aria-label="关闭详情面板"
+                @click="closeDetail"
               >
-                关闭
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" />
+                </svg>
               </button>
             </header>
 
-            <div class="bd-drawer-search">
-              <div class="bd-search-wrap bd-drawer-search-wrap">
-                <svg
-                  class="bd-search-icon"
-                  viewBox="0 0 24 24"
-                  width="14"
-                  height="14"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="square"
-                  aria-hidden="true"
-                >
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
-                <input
-                  v-model="doneSearchQuery"
-                  type="search"
-                  class="bd-search-input"
-                  placeholder="筛选已完成任务..."
-                  aria-label="搜索已完成任务"
-                  @keydown.esc.stop="doneSearchQuery ? (doneSearchQuery = '') : (isDoneDrawerOpen = false)"
-                >
+            <!-- Prominent Actions Bar inside Detail Panel -->
+            <div class="ln-detail-actions">
+              <template v-if="detailItem.isArchived">
                 <button
-                  v-if="doneSearchQuery"
                   type="button"
-                  class="bd-search-clear"
-                  aria-label="清空已完成搜索"
-                  @click="doneSearchQuery = ''"
+                  class="ln-btn ln-btn-reopen"
+                  :disabled="mutatingIds.has(detailItem.id)"
+                  @click="unarchiveItem(detailItem)"
                 >
-                  ×
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M8 11.2V7.4M6.3 9L8 7.3L9.7 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>取消归档</span>
                 </button>
-              </div>
+              </template>
+
+              <template v-else-if="detailItem.status === 'todo'">
+                <button
+                  type="button"
+                  class="ln-btn ln-btn-complete"
+                  :disabled="mutatingIds.has(detailItem.id)"
+                  @click="completeItem(detailItem)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>完成</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="ln-btn ln-btn-archive"
+                  :disabled="mutatingIds.has(detailItem.id)"
+                  @click="archiveItem(detailItem)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M6.4 8.5H9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>归档</span>
+                </button>
+              </template>
+
+              <template v-else>
+                <button
+                  type="button"
+                  class="ln-btn ln-btn-reopen"
+                  :disabled="mutatingIds.has(detailItem.id)"
+                  @click="reopenItem(detailItem)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M3.2 7.8A4.8 4.8 0 1 1 4.6 11.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    <path d="M2.5 5.2V8.2H5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>重开</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="ln-btn ln-btn-archive"
+                  :disabled="mutatingIds.has(detailItem.id)"
+                  @click="archiveItem(detailItem)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M3.2 5.5V12.5C3.2 13.05 3.65 13.5 4.2 13.5H11.8C12.35 13.5 12.8 13.05 12.8 12.5V5.5" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M6.4 8.5H9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>归档</span>
+                </button>
+              </template>
             </div>
 
-            <div class="bd-drawer-body">
-              <div v-if="filteredDoneItems.length === 0" class="bd-drawer-empty">
-                {{ doneSearchQuery.trim() ? '没有匹配的已完成任务' : '暂无已完成事项' }}
+            <div class="ln-detail-body">
+              <div class="ln-inspector-field">
+                <label class="ln-detail-label" for="ln-draft-title">任务标题</label>
+                <input
+                  id="ln-draft-title"
+                  v-model="draftTitle"
+                  type="text"
+                  class="ln-inspector-input"
+                  placeholder="任务标题"
+                  @keydown="onDetailFieldKeydown"
+                >
               </div>
 
-              <article
-                v-for="item in filteredDoneItems"
-                :key="item.id"
-                class="bd-done-card"
-              >
-                <div class="bd-done-card-body">
-                  <div class="bd-done-card-head">
-                    <span class="bd-prio-tag" :class="`is-${item.priority}`">
-                      {{ PRIORITY_LABEL[item.priority] }}
-                    </span>
-                    <p class="bd-done-card-title">{{ item.title }}</p>
-                  </div>
-                  <p v-if="item.notes" class="bd-card-notes">{{ item.notes }}</p>
+              <div class="ln-inspector-field">
+                <label class="ln-detail-label" for="ln-draft-project">所属项目</label>
+                <input
+                  id="ln-draft-project"
+                  v-model="draftProject"
+                  type="text"
+                  list="ln-project-options"
+                  class="ln-inspector-input is-project"
+                  placeholder="项目名称（可选）"
+                  @keydown="onDetailFieldKeydown"
+                >
+                <datalist id="ln-project-options">
+                  <option v-for="proj in knownProjects" :key="proj" :value="proj" />
+                </datalist>
+              </div>
 
-                  <div v-if="item.attachments.length > 0" class="bd-card-thumbs">
-                    <button
-                      v-for="(att, idx) in item.attachments.slice(0, 3)"
-                      :key="att.id"
-                      type="button"
-                      class="bd-card-thumb-btn"
-                      :aria-label="`查看图片 ${att.originalName}`"
-                      @click.stop="openLightbox(item.attachments, idx)"
-                    >
-                      <img
-                        :src="att.url"
-                        :alt="att.originalName"
-                        class="bd-card-thumb-img"
-                        loading="lazy"
-                      >
-                      <span
-                        v-if="idx === 2 && item.attachments.length > 3"
-                        class="bd-card-thumb-more"
-                      >
-                        +{{ item.attachments.length - 3 }}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                <footer class="bd-card-foot">
-                  <time
-                    class="bd-card-date"
-                    :datetime="item.completedAt || item.updatedAt"
-                    :title="`完成于 ${formatFullTimestamp(item.completedAt || item.updatedAt)}`"
+              <div class="ln-inspector-field">
+                <span class="ln-detail-label">优先级</span>
+                <div class="ln-inspector-prio-group" role="group" aria-label="调整任务优先级">
+                  <button
+                    v-for="opt in PRIORITIES"
+                    :key="opt.value"
+                    type="button"
+                    class="ln-inspector-prio-btn"
+                    :class="[`is-${opt.value}`, { 'is-active': draftPriority === opt.value }]"
+                    @click="draftPriority = opt.value"
                   >
-                    {{ formatShortTimestamp(item.completedAt || item.updatedAt) }}
-                  </time>
+                    <svg
+                      v-if="opt.value === 'xhigh'"
+                      class="ln-prio-svg is-xhigh"
+                      viewBox="0 0 16 16"
+                      width="13"
+                      height="13"
+                      aria-hidden="true"
+                    >
+                      <rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor" />
+                      <path d="M8 4.6V8.6" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" />
+                      <circle cx="8" cy="11.2" r="0.95" fill="#FFFFFF" />
+                    </svg>
+                    <svg
+                      v-else-if="opt.value === 'high'"
+                      class="ln-prio-svg is-high"
+                      viewBox="0 0 16 16"
+                      width="13"
+                      height="13"
+                      aria-hidden="true"
+                    >
+                      <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                      <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+                      <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" />
+                    </svg>
+                    <svg
+                      v-else-if="opt.value === 'medium'"
+                      class="ln-prio-svg is-medium"
+                      viewBox="0 0 16 16"
+                      width="13"
+                      height="13"
+                      aria-hidden="true"
+                    >
+                      <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                      <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" />
+                      <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+                    </svg>
+                    <svg
+                      v-else
+                      class="ln-prio-svg is-low"
+                      viewBox="0 0 16 16"
+                      width="13"
+                      height="13"
+                      aria-hidden="true"
+                    >
+                      <rect x="2.5" y="9.5" width="2.4" height="4" rx="0.8" fill="currentColor" />
+                      <rect x="6.8" y="6.5" width="2.4" height="7" rx="0.8" fill="currentColor" opacity="0.22" />
+                      <rect x="11.1" y="3" width="2.4" height="10.5" rx="0.8" fill="currentColor" opacity="0.22" />
+                    </svg>
+                    <span>{{ opt.label }}</span>
+                  </button>
+                </div>
+              </div>
 
-                  <div class="bd-card-actions">
-                    <button
-                      type="button"
-                      class="bd-act-btn is-promote"
-                      :disabled="mutatingIds.has(item.id)"
-                      @click="moveStatus(item, 'todo')"
-                    >
-                      重开
-                    </button>
-                    <button
-                      type="button"
-                      class="bd-act-btn is-danger"
-                      :disabled="mutatingIds.has(item.id)"
-                      @click="deleteItem(item)"
-                    >
-                      删除
-                    </button>
-                  </div>
-                </footer>
-              </article>
+              <div class="ln-inspector-field">
+                <label class="ln-detail-label" for="ln-draft-notes">备注详情</label>
+                <textarea
+                  id="ln-draft-notes"
+                  v-model="draftNotes"
+                  class="ln-inspector-textarea"
+                  rows="5"
+                  placeholder="添加备注..."
+                  @keydown="onDetailFieldKeydown"
+                />
+              </div>
+
+              <p v-if="detailEditError" class="ln-inspector-error" role="alert">
+                {{ detailEditError }}
+              </p>
+
+              <div class="ln-inspector-savebtns">
+                <button
+                  type="button"
+                  class="ln-save-btn is-cancel"
+                  :disabled="!isDetailDirty || isSavingDetail"
+                  @click="resetDetailDraft"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="ln-save-btn is-save"
+                  :disabled="!isDetailDirty || !draftTitle.trim() || isSavingDetail"
+                  @click="saveDetailEdit"
+                >
+                  {{ isSavingDetail ? '保存中...' : '保存' }}
+                </button>
+              </div>
+
+              <div v-if="detailItem.attachments.length > 0" class="ln-detail-section">
+                <div class="ln-detail-label">附图 ({{ detailItem.attachments.length }})</div>
+                <div class="ln-detail-gallery">
+                  <button
+                    v-for="(att, idx) in detailItem.attachments"
+                    :key="att.id"
+                    type="button"
+                    class="ln-gallery-btn"
+                    :aria-label="`查看大图 ${att.originalName}`"
+                    @click="openLightbox(detailItem.attachments, idx)"
+                  >
+                    <img :src="att.url" :alt="att.originalName" class="ln-gallery-img" loading="lazy">
+                  </button>
+                </div>
+              </div>
+
+              <div class="ln-detail-meta">
+                <div class="ln-meta-row">
+                  <span class="ln-meta-key">当前优先级</span>
+                  <span class="ln-prio-badge" :class="`is-${detailItem.priority}`">
+                    {{ PRIORITY_LABEL[detailItem.priority] }}
+                  </span>
+                </div>
+                <div class="ln-meta-row">
+                  <span class="ln-meta-key">创建时间</span>
+                  <span class="ln-meta-val">{{ formatFullTimestamp(detailItem.createdAt) }}</span>
+                </div>
+                <div v-if="detailItem.completedAt" class="ln-meta-row">
+                  <span class="ln-meta-key">完成时间</span>
+                  <span class="ln-meta-val">{{ formatFullTimestamp(detailItem.completedAt) }}</span>
+                </div>
+              </div>
             </div>
           </aside>
         </div>
       </Transition>
     </Teleport>
 
-    <!-- Sharp Lightbox Modal -->
+    <!-- Linear Lightbox Modal -->
     <Teleport to="body">
       <div
         v-if="lightboxImage && lightboxState"
-        class="bd-lightbox"
+        class="ln-lightbox"
         role="dialog"
         aria-modal="true"
         :aria-label="lightboxImage.originalName"
@@ -1412,50 +1228,41 @@ onBeforeUnmount(() => {
             v-for="direction in [-1, 1]"
             :key="direction"
             type="button"
-            class="bd-lightbox-arrow"
+            class="ln-lightbox-arrow"
             :class="direction < 0 ? 'is-prev' : 'is-next'"
             :aria-label="direction < 0 ? '上一张' : '下一张'"
             @click="stepLightbox(direction)"
           >
-            <svg
-              width="22"
-              height="22"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="square"
-              aria-hidden="true"
-            >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path :d="direction < 0 ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7'" />
             </svg>
           </button>
         </template>
 
-        <div class="bd-lightbox-frame">
+        <div class="ln-lightbox-frame">
           <img
             :src="lightboxImage.url"
             :alt="lightboxImage.originalName"
-            class="bd-lightbox-img"
+            class="ln-lightbox-img"
           >
-          <div class="bd-lightbox-bar">
-            <span class="bd-lightbox-name" aria-live="polite">
-              <span class="bd-lightbox-counter">
+          <div class="ln-lightbox-bar">
+            <span class="ln-lightbox-name" aria-live="polite">
+              <span class="ln-lightbox-counter">
                 {{ lightboxState.index + 1 }} / {{ lightboxState.images.length }}
               </span>
               {{ lightboxImage.originalName }}
             </span>
-            <div class="bd-lightbox-actions">
+            <div class="ln-lightbox-actions">
               <a
                 :href="lightboxImage.url"
                 :download="lightboxImage.originalName"
-                class="bd-lightbox-btn"
+                class="ln-lightbox-btn"
               >
                 下载原图
               </a>
               <button
                 type="button"
-                class="bd-lightbox-btn"
+                class="ln-lightbox-btn"
                 @click="closeLightbox"
               >
                 关闭
@@ -1468,89 +1275,199 @@ onBeforeUnmount(() => {
   </section>
 </template>
 
+<style>
+/* Linear Light Palette (default) */
+.ln-viewport,
+.ln-detail-backdrop,
+.ln-lightbox {
+  --ln-canvas: #F7F8FA;
+  --ln-surface: #FFFFFF;
+  --ln-surface-hover: #F2F4F8;
+  --ln-surface-elevated: #FFFFFF;
+  --ln-surface-subtle: #EFF1F5;
+  --ln-border: rgba(15, 23, 42, 0.08);
+  --ln-border-strong: rgba(15, 23, 42, 0.16);
+  --ln-ink: #111318;
+  --ln-muted: #626875;
+  --ln-accent: #5E6AD2;
+  --ln-accent-soft: rgba(94, 106, 210, 0.12);
+  --ln-urgent: #E5484D;
+  --ln-urgent-soft: rgba(229, 72, 77, 0.12);
+  --ln-high: #F2994A;
+  --ln-high-soft: rgba(242, 153, 74, 0.14);
+  --ln-emerald: #3A9A6E;
+  --ln-emerald-soft: rgba(58, 154, 110, 0.12);
+  --ln-pt0-bg: rgba(94, 106, 210, 0.11);
+  --ln-pt0-fg: #3F4BB5;
+  --ln-pt0-bd: rgba(94, 106, 210, 0.24);
+  --ln-pt1-bg: rgba(46, 154, 106, 0.11);
+  --ln-pt1-fg: #1F7852;
+  --ln-pt1-bd: rgba(46, 154, 106, 0.24);
+  --ln-pt2-bg: rgba(217, 130, 43, 0.12);
+  --ln-pt2-fg: #A65A12;
+  --ln-pt2-bd: rgba(217, 130, 43, 0.26);
+  --ln-pt3-bg: rgba(201, 93, 132, 0.11);
+  --ln-pt3-fg: #A1355E;
+  --ln-pt3-bd: rgba(201, 93, 132, 0.24);
+  --ln-pt4-bg: rgba(56, 140, 200, 0.11);
+  --ln-pt4-fg: #1E679B;
+  --ln-pt4-bd: rgba(56, 140, 200, 0.24);
+  --ln-pt5-bg: rgba(139, 108, 232, 0.11);
+  --ln-pt5-fg: #6442B8;
+  --ln-pt5-bd: rgba(139, 108, 232, 0.24);
+  --ln-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --ln-panel-shadow: -8px 0 32px rgba(15, 23, 42, 0.12);
+}
+
+/* Linear Obsidian Dark Palette */
+:root[data-theme='dark'] .ln-viewport,
+:root[data-theme='dark'] .ln-detail-backdrop,
+:root[data-theme='dark'] .ln-lightbox {
+  color-scheme: dark;
+  --ln-canvas: #0D0E12;
+  --ln-surface: #13151B;
+  --ln-surface-hover: #1A1D25;
+  --ln-surface-elevated: #1D202A;
+  --ln-surface-subtle: #181B23;
+  --ln-border: rgba(255, 255, 255, 0.07);
+  --ln-border-strong: rgba(255, 255, 255, 0.14);
+  --ln-ink: #EEEFF2;
+  --ln-muted: #8A8F98;
+  --ln-accent: #5E6AD2;
+  --ln-accent-soft: rgba(94, 106, 210, 0.18);
+  --ln-urgent: #E5484D;
+  --ln-urgent-soft: rgba(229, 72, 77, 0.16);
+  --ln-high: #F2994A;
+  --ln-high-soft: rgba(242, 153, 74, 0.16);
+  --ln-emerald: #3A9A6E;
+  --ln-emerald-soft: rgba(58, 154, 110, 0.16);
+  --ln-pt0-bg: rgba(110, 123, 226, 0.18);
+  --ln-pt0-fg: #A8B3FF;
+  --ln-pt0-bd: rgba(110, 123, 226, 0.30);
+  --ln-pt1-bg: rgba(58, 154, 110, 0.18);
+  --ln-pt1-fg: #73D9AA;
+  --ln-pt1-bd: rgba(58, 154, 110, 0.30);
+  --ln-pt2-bg: rgba(217, 130, 43, 0.18);
+  --ln-pt2-fg: #F5BC7A;
+  --ln-pt2-bd: rgba(217, 130, 43, 0.30);
+  --ln-pt3-bg: rgba(201, 93, 132, 0.18);
+  --ln-pt3-fg: #F399B9;
+  --ln-pt3-bd: rgba(201, 93, 132, 0.30);
+  --ln-pt4-bg: rgba(75, 148, 198, 0.18);
+  --ln-pt4-fg: #82C8FA;
+  --ln-pt4-bd: rgba(75, 148, 198, 0.30);
+  --ln-pt5-bg: rgba(149, 117, 222, 0.18);
+  --ln-pt5-fg: #C7B3FF;
+  --ln-pt5-bd: rgba(149, 117, 222, 0.30);
+  --ln-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ln-panel-shadow: -12px 0 40px rgba(0, 0, 0, 0.55);
+}
+</style>
+
 <style scoped>
-.bd-viewport,
-.bd-drawer-backdrop {
-  --bd-p-xhigh: #D93025;
-  --bd-p-high: #C85A17;
-  --bd-p-low: #64748B;
-  --bd-done-bar: #1E6F5C;
-}
-
-:global(:root[data-theme='dark']) .bd-viewport,
-:global(:root[data-theme='dark']) .bd-drawer-backdrop {
-  --bd-p-xhigh: #F4212E;
-  --bd-p-high: #E87A3E;
-  --bd-p-low: #8B98A5;
-  --bd-done-bar: #38B28E;
-}
-
-.bd-viewport {
+.ln-viewport {
   flex: 1;
   min-height: 0;
   width: 100%;
   display: flex;
-  justify-content: center;
-  overflow: hidden;
-  background: var(--wb-surface);
-}
-
-.bd-workspace {
-  width: 100%;
-  max-width: 920px;
-  height: 100%;
-  min-height: 0;
-  border-left: 1px solid var(--wb-border);
-  border-right: 1px solid var(--wb-border);
-  display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--wb-surface);
+  background: var(--ln-canvas);
+  color: var(--ln-ink);
 }
 
-/* Top Header */
-.bd-topbar {
+/* Header */
+.ln-topbar {
   flex-shrink: 0;
   min-height: 54px;
-  padding: 8px 18px;
-  border-bottom: 1px solid var(--wb-border);
-  background: var(--wb-surface);
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--ln-border);
+  background: var(--ln-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
 }
 
-.bd-topbar-left {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  min-width: 0;
-}
-
-.bd-topbar-left h1 {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
-.bd-active-count {
-  font-family: var(--wb-font-mono);
-  font-size: 12px;
-  color: var(--wb-muted);
-  white-space: nowrap;
-}
-
-.bd-topbar-right {
+.ln-topbar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 16px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ln-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ln-ink);
+  white-space: nowrap;
+}
+
+.ln-view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.ln-view-tab {
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ln-muted);
+  font-size: 13px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+
+.ln-view-tab:hover {
+  color: var(--ln-ink);
+}
+
+.ln-view-tab.is-active {
+  background: transparent;
+  color: var(--ln-ink);
+  box-shadow: inset 0 -2px 0 var(--ln-ink);
+}
+
+.ln-tab-icon.is-todo {
+  color: var(--ln-accent);
+}
+
+.ln-tab-icon.is-done {
+  color: var(--ln-emerald);
+}
+
+.ln-tab-icon.is-archived {
+  color: var(--ln-muted);
+}
+
+.ln-tab-count {
+  font-family: var(--wb-font-mono);
+  font-size: 11.5px;
+  color: var(--ln-muted);
+}
+
+.ln-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
-.bd-search-wrap {
+.ln-search-wrap {
   position: relative;
   width: 240px;
   max-width: 100%;
@@ -1558,1052 +1475,1061 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 
-.bd-search-icon {
+.ln-search-icon {
   position: absolute;
   left: 10px;
-  color: var(--wb-muted);
+  color: var(--ln-muted);
   pointer-events: none;
 }
 
-.bd-search-input {
+.ln-search-input {
   width: 100%;
   height: 32px;
   padding: 0 28px 0 30px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
+  border: 1px solid var(--ln-border);
+  border-radius: 3px;
+  background: var(--ln-canvas);
+  color: var(--ln-ink);
   font-size: 13px;
   outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.bd-search-input:focus {
-  border-color: var(--wb-accent);
-  background: var(--wb-surface);
+.ln-search-input::placeholder {
+  color: var(--ln-muted);
 }
 
-.bd-search-input::-webkit-search-cancel-button {
+.ln-search-input:focus {
+  border-color: var(--ln-accent);
+  background: var(--ln-surface);
+}
+
+.ln-search-input::-webkit-search-cancel-button {
   -webkit-appearance: none;
 }
 
-.bd-search-clear {
+.ln-search-clear {
   position: absolute;
   right: 4px;
   width: 24px;
   height: 24px;
   padding: 0;
   border: none;
-  border-radius: 0;
+  border-radius: 2px;
   background: transparent;
-  color: var(--wb-muted);
-  font-size: 16px;
+  color: var(--ln-muted);
+  font-size: 15px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
-.bd-search-clear:hover {
-  color: var(--wb-ink);
+.ln-search-clear:hover {
+  color: var(--ln-ink);
+  background: var(--ln-surface-hover);
 }
 
-.bd-done-trigger {
+.ln-refresh-btn {
+  width: 32px;
   height: 32px;
-  padding: 0 11px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  color: var(--wb-ink);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.bd-done-trigger:hover,
-.bd-done-trigger.is-open {
-  background: var(--wb-surface-subtle);
-  border-color: var(--wb-border-strong);
-}
-
-.bd-done-dot {
-  width: 7px;
-  height: 7px;
-  background: var(--bd-done-bar);
-  flex-shrink: 0;
-}
-
-.bd-done-trigger-count {
-  font-family: var(--wb-font-mono);
-  font-size: 12px;
-  color: var(--wb-muted);
-}
-
-/* Composer */
-.bd-composer {
-  flex-shrink: 0;
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--wb-border);
-  background: var(--wb-surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  transition: background-color 100ms ease, box-shadow 100ms ease;
-}
-
-.bd-composer.is-file-drop {
-  background: var(--wb-accent-soft);
-  box-shadow: inset 0 0 0 1px var(--wb-accent);
-}
-
-.bd-composer-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bd-title-input {
-  flex: 1;
-  min-width: 0;
-  height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  font-size: 14px;
-  outline: none;
-}
-
-.bd-title-input:focus {
-  border-color: var(--wb-accent);
-}
-
-.bd-priority-selector {
-  display: flex;
-  flex-shrink: 0;
-  border: 1px solid var(--wb-border);
-  background: var(--wb-surface);
-}
-
-.bd-prio-opt {
-  height: 34px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--wb-muted);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.bd-prio-opt + .bd-prio-opt {
-  border-left: 1px solid var(--wb-border);
-}
-
-.bd-prio-opt:hover:not(.is-active) {
-  background: var(--wb-hover);
-  color: var(--wb-ink);
-}
-
-.bd-prio-opt.is-xhigh.is-active {
-  background: var(--bd-p-xhigh);
-  color: #FFFFFF;
-}
-
-.bd-prio-opt.is-high.is-active {
-  background: var(--bd-p-high);
-  color: #FFFFFF;
-}
-
-.bd-prio-opt.is-medium.is-active {
-  background: var(--wb-btn-primary-bg);
-  color: var(--wb-btn-primary-fg);
-}
-
-.bd-prio-opt.is-low.is-active {
-  background: var(--bd-p-low);
-  color: #FFFFFF;
-}
-
-.bd-notes-toggle {
-  height: 36px;
-  padding: 0 11px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  color: var(--wb-muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.bd-notes-toggle:hover:not(:disabled),
-.bd-notes-toggle.is-open {
-  color: var(--wb-ink);
-  border-color: var(--wb-border-strong);
-}
-
-.bd-notes-toggle:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.bd-primary-btn {
-  height: 36px;
-  padding: 0 18px;
-  border: none;
-  border-radius: 0;
-  background: var(--wb-btn-primary-bg);
-  color: var(--wb-btn-primary-fg);
-  font-size: 13.5px;
-  font-weight: 700;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.bd-primary-btn:hover:not(:disabled) {
-  background: var(--wb-btn-primary-hover);
-}
-
-.bd-primary-btn:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.bd-pending-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.bd-pending-tile {
-  position: relative;
-  width: 48px;
-  height: 48px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.bd-pending-img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 0;
-}
-
-.bd-thumb-remove {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 18px;
-  height: 18px;
   padding: 0;
-  border: none;
-  border-left: 1px solid var(--wb-border);
-  border-bottom: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: rgba(0, 0, 0, 0.72);
-  color: #FFFFFF;
-  font-size: 13px;
-  line-height: 1;
+  border: 1px solid var(--ln-border);
+  border-radius: 3px;
+  background: var(--ln-surface-elevated);
+  color: var(--ln-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.bd-thumb-remove:hover:not(:disabled) {
-  background: var(--wb-danger);
-}
-
-.bd-thumb-remove:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.bd-composer-notes-row {
-  display: flex;
-}
-
-.bd-notes-textarea {
-  width: 100%;
-  padding: 8px 12px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  font-size: 13px;
-  line-height: 1.5;
-  resize: vertical;
-  outline: none;
-}
-
-.bd-notes-textarea:focus {
-  border-color: var(--wb-accent);
-}
-
-/* Error Banner */
-.bd-error-banner {
   flex-shrink: 0;
-  padding: 8px 18px;
-  border-bottom: 1px solid var(--wb-danger-border);
-  background: var(--wb-surface-subtle);
-  color: var(--wb-danger);
-  font-size: 13px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
-.bd-error-dismiss {
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--wb-danger-border);
-  border-radius: 0;
-  background: transparent;
-  color: var(--wb-danger);
-  font-size: 12px;
-  font-weight: 600;
+.ln-refresh-btn:hover:not(:disabled) {
+  color: var(--ln-ink);
+  border-color: var(--ln-border-strong);
+  background: var(--ln-surface-hover);
 }
 
-/* Priority Filter Strip */
-.bd-filter-strip {
-  flex-shrink: 0;
-  display: flex;
-  border-bottom: 1px solid var(--wb-border);
-  background: var(--wb-surface);
-  overflow-x: auto;
-}
-
-.bd-filter-tab {
-  height: 36px;
-  padding: 0 14px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--wb-muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.bd-filter-tab + .bd-filter-tab {
-  border-left: 1px solid var(--wb-border);
-}
-
-.bd-filter-tab:hover {
-  background: var(--wb-hover);
-  color: var(--wb-ink);
-}
-
-.bd-filter-tab.is-active {
-  background: var(--wb-surface-subtle);
-  color: var(--wb-ink);
-  box-shadow: inset 0 -2px 0 var(--wb-ink);
-}
-
-.bd-filter-tab.is-xhigh.is-active {
-  color: var(--bd-p-xhigh);
-  box-shadow: inset 0 -2px 0 var(--bd-p-xhigh);
-}
-
-.bd-filter-tab.is-high.is-active {
-  color: var(--bd-p-high);
-  box-shadow: inset 0 -2px 0 var(--bd-p-high);
-}
-
-.bd-filter-tab.is-low.is-active {
-  color: var(--bd-p-low);
-  box-shadow: inset 0 -2px 0 var(--bd-p-low);
-}
-
-.bd-filter-count {
-  font-family: var(--wb-font-mono);
-  font-size: 11.5px;
-  color: var(--wb-muted);
-}
-
-/* Active Task List */
-.bd-list-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 14px 18px 24px;
-}
-
-.bd-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.bd-empty-state {
-  padding: 56px 24px;
-  text-align: center;
-  color: var(--wb-muted);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-
-.bd-empty-title {
-  margin: 0;
-  font-size: 15.5px;
-  font-weight: 650;
-  color: var(--wb-ink);
-}
-
-.bd-empty-desc {
-  margin: 0;
-  max-width: 48ch;
-  font-size: 13px;
-  line-height: 1.65;
-}
-
-/* Cards */
-.bd-card {
-  position: relative;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  padding: 12px 14px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  transition: border-color 100ms ease, background-color 100ms ease;
-}
-
-.bd-card.is-p-xhigh {
-  border-left: 3px solid var(--bd-p-xhigh);
-}
-
-.bd-card.is-p-high {
-  border-left: 3px solid var(--bd-p-high);
-}
-
-.bd-card:hover {
-  border-color: var(--wb-border-strong);
-  background: var(--wb-surface-subtle);
-}
-
-.bd-card.is-p-xhigh:hover {
-  border-left-color: var(--bd-p-xhigh);
-}
-
-.bd-card.is-p-high:hover {
-  border-left-color: var(--bd-p-high);
-}
-
-.bd-card.is-editing {
-  border-color: var(--wb-accent);
-  background: var(--wb-surface);
-}
-
-.bd-card.is-file-drop {
-  border-color: var(--wb-accent);
-  box-shadow: inset 0 0 0 1px var(--wb-accent);
-  background: var(--wb-accent-soft);
-}
-
-.bd-card-body {
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  outline: none;
-}
-
-.bd-card-body:focus-visible {
-  outline: 2px solid var(--wb-accent);
-  outline-offset: 2px;
-}
-
-.bd-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.bd-card-title-wrap {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-
-/* Priority Tags (0px radius) */
-.bd-prio-tag {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 0;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-  border: 1px solid transparent;
-}
-
-.bd-prio-tag.is-xhigh {
-  background: var(--bd-p-xhigh);
-  border-color: var(--bd-p-xhigh);
-  color: #FFFFFF;
-}
-
-.bd-prio-tag.is-high {
-  background: var(--bd-p-high);
-  border-color: var(--bd-p-high);
-  color: #FFFFFF;
-}
-
-.bd-prio-tag.is-medium {
-  background: var(--wb-surface-subtle);
-  border-color: var(--wb-border-strong);
-  color: var(--wb-ink);
-}
-
-.bd-prio-tag.is-low {
-  background: transparent;
-  border-color: var(--bd-p-low);
-  color: var(--bd-p-low);
-}
-
-.bd-card-title {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-  line-height: 1.45;
-  color: var(--wb-ink);
-  word-break: break-word;
-}
-
-.bd-card-notes {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--wb-muted);
-  white-space: pre-wrap;
-  word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-/* Card Thumbnail Strip */
-.bd-card-thumbs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.bd-card-thumb-btn {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  padding: 0;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.bd-card-thumb-btn:hover {
-  border-color: var(--wb-border-strong);
-}
-
-.bd-card-thumb-img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 0;
-}
-
-.bd-card-thumb-more {
-  position: absolute;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.58);
-  color: #FFFFFF;
-  font-family: var(--wb-font-mono);
-  font-size: 13px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.bd-card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 2px;
-  flex-wrap: wrap;
-}
-
-.bd-card-foot-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.bd-inline-prio-group {
-  display: inline-flex;
-  border: 1px solid var(--wb-border);
-  background: var(--wb-surface);
-}
-
-.bd-inline-prio-btn {
-  height: 22px;
-  padding: 0 7px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--wb-muted);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.bd-inline-prio-btn + .bd-inline-prio-btn {
-  border-left: 1px solid var(--wb-border);
-}
-
-.bd-inline-prio-btn:hover:not(:disabled):not(.is-current) {
-  background: var(--wb-hover);
-  color: var(--wb-ink);
-}
-
-.bd-inline-prio-btn.is-xhigh.is-current {
-  background: var(--bd-p-xhigh);
-  color: #FFFFFF;
-}
-
-.bd-inline-prio-btn.is-high.is-current {
-  background: var(--bd-p-high);
-  color: #FFFFFF;
-}
-
-.bd-inline-prio-btn.is-medium.is-current {
-  background: var(--wb-btn-primary-bg);
-  color: var(--wb-btn-primary-fg);
-}
-
-.bd-inline-prio-btn.is-low.is-current {
-  background: var(--bd-p-low);
-  color: #FFFFFF;
-}
-
-.bd-inline-prio-btn:disabled {
+.ln-refresh-btn:disabled {
   opacity: 0.55;
   cursor: default;
 }
 
-.bd-card-date {
-  font-family: var(--wb-font-mono);
-  font-size: 11.5px;
-  color: var(--wb-muted);
-  white-space: nowrap;
+.ln-refresh-btn.is-spinning svg {
+  animation: ln-spin 700ms linear infinite;
+}
+
+@keyframes ln-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Priority Filter Bar */
+.ln-filter-bar {
   flex-shrink: 0;
-  padding-top: 2px;
+  border-bottom: 1px solid var(--ln-border);
+  background: var(--ln-surface);
+  padding: 8px 20px;
 }
 
-.bd-card-uploading {
-  font-family: var(--wb-font-mono);
-  font-size: 11px;
-  color: var(--wb-accent);
-  white-space: nowrap;
-}
-
-.bd-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-.bd-act-btn {
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  color: var(--wb-muted);
-  font-size: 11.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.bd-act-btn:hover:not(:disabled) {
-  color: var(--wb-ink);
-  border-color: var(--wb-border-strong);
-  background: var(--wb-hover);
-}
-
-.bd-act-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.bd-act-btn.is-complete:hover:not(:disabled) {
-  color: var(--bd-done-bar);
-  border-color: var(--bd-done-bar);
-}
-
-.bd-act-btn.is-promote:hover:not(:disabled) {
-  color: var(--bd-p-high);
-  border-color: var(--bd-p-high);
-}
-
-.bd-act-btn.is-danger:hover:not(:disabled) {
-  color: var(--wb-danger);
-  border-color: var(--wb-danger-border);
-}
-
-.bd-act-btn.is-primary {
-  border-color: var(--wb-btn-primary-bg);
-  background: var(--wb-btn-primary-bg);
-  color: var(--wb-btn-primary-fg);
-}
-
-.bd-act-btn.is-primary:hover:not(:disabled) {
-  background: var(--wb-btn-primary-hover);
-  color: var(--wb-btn-primary-fg);
-  border-color: var(--wb-btn-primary-hover);
-}
-
-/* Inline Edit */
-.bd-edit-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bd-edit-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bd-edit-title {
-  flex: 1;
-  min-width: 0;
-  height: 34px;
-  padding: 0 9px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
-  font-size: 14px;
-  font-weight: 600;
-  outline: none;
-}
-
-.bd-edit-notes {
-  width: 100%;
-  padding: 7px 9px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
-  font-size: 13px;
-  line-height: 1.5;
-  resize: vertical;
-  outline: none;
-}
-
-.bd-edit-title:focus,
-.bd-edit-notes:focus {
-  border-color: var(--wb-accent);
-  background: var(--wb-surface);
-}
-
-.bd-edit-thumbs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.bd-edit-thumb-tile {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.bd-thumb-open {
-  display: block;
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-}
-
-.bd-thumb-img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 0;
-}
-
-.bd-edit-actions {
+.ln-filter-inner {
+  max-width: 1080px;
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
-.bd-edit-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bd-edit-hint {
-  font-family: var(--wb-font-mono);
-  font-size: 11px;
-  color: var(--wb-muted);
-}
-
-.bd-edit-btns {
+.ln-filter-group {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
-/* Completed Drawer */
-.bd-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  background: rgba(0, 0, 0, 0.42);
-  display: flex;
-  justify-content: flex-end;
+.ln-filter-chip {
+  height: 28px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ln-muted);
+  font-size: 12px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.bd-drawer-panel {
-  width: min(480px, 100vw);
-  height: 100%;
-  background: var(--wb-surface);
-  border-left: 1px solid var(--wb-border);
-  border-top: 3px solid var(--wb-timer-accent);
-  border-radius: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.ln-filter-chip:hover {
+  color: var(--ln-ink);
+  background: var(--ln-surface-hover);
 }
 
-.bd-drawer-head {
+.ln-filter-chip.is-active {
+  background: var(--ln-surface-subtle);
+  color: var(--ln-ink);
+}
+
+.ln-filter-chip.is-xhigh.is-active {
+  background: var(--ln-urgent-soft);
+  color: var(--ln-urgent);
+}
+
+.ln-filter-chip.is-high.is-active {
+  background: var(--ln-high-soft);
+  color: var(--ln-high);
+}
+
+.ln-filter-chip.is-medium.is-active {
+  background: var(--ln-accent-soft);
+  color: var(--ln-accent);
+}
+
+.ln-chip-count {
+  font-family: var(--wb-font-mono);
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+/* Priority Signal SVGs */
+.ln-prio-svg.is-xhigh {
+  color: var(--ln-urgent);
+}
+
+.ln-prio-svg.is-high {
+  color: var(--ln-high);
+}
+
+.ln-prio-svg.is-medium {
+  color: var(--ln-accent);
+}
+
+.ln-prio-svg.is-low {
+  color: var(--ln-muted);
+}
+
+/* Error Banner */
+.ln-error-banner {
   flex-shrink: 0;
-  height: 51px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--wb-border);
+  padding: 9px 20px;
+  border-bottom: 1px solid rgba(229, 72, 77, 0.35);
+  background: var(--ln-urgent-soft);
+  color: var(--ln-urgent);
+  font-size: 13px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
 
-.bd-drawer-title-group {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+.ln-error-close {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(229, 72, 77, 0.4);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ln-urgent);
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.bd-drawer-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--wb-ink);
-}
-
-.bd-drawer-search {
-  flex-shrink: 0;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--wb-border);
-  background: var(--wb-surface-subtle);
-}
-
-.bd-drawer-search-wrap {
-  width: 100%;
-}
-
-.bd-drawer-body {
+/* Scrollable Issue Canvas */
+.ln-scroll-canvas {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px 16px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  padding: 18px 20px 32px;
 }
 
-.bd-drawer-empty {
-  padding: 36px 16px;
-  border: 1px dashed var(--wb-border);
+.ln-container {
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.ln-empty-panel {
+  border: 1px solid var(--ln-border);
+  border-radius: 2px;
+  background: var(--ln-surface);
+  padding: 64px 24px;
   text-align: center;
-  font-size: 12.5px;
-  color: var(--wb-muted);
-}
-
-.bd-done-card {
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  padding: 11px 12px 9px;
+  color: var(--ln-muted);
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
 }
 
-.bd-done-card:hover {
-  border-color: var(--wb-border-strong);
-  background: var(--wb-surface-subtle);
-}
-
-.bd-done-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.bd-done-card-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.bd-done-card-title {
+.ln-empty-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 500;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ln-ink);
+}
+
+.ln-empty-desc {
+  margin: 0;
+  max-width: 48ch;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ln-issue-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.ln-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px;
+  background: var(--ln-surface);
+  border: 1px solid var(--ln-border);
+  border-radius: 2px;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease;
+  outline: none;
+}
+
+.ln-check-btn {
+  width: 36px;
+  height: 36px;
+  margin: -6px 0 -6px -8px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.ln-check-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ln-check-box {
+  width: 20px;
+  height: 20px;
+  border-radius: 3px;
+  border: 1.5px solid var(--ln-border-strong);
+  background: var(--ln-canvas);
+  color: var(--ln-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease, transform 80ms ease;
+}
+
+.ln-check-box svg {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.ln-check-btn:hover:not(:disabled) .ln-check-box,
+.ln-check-btn:focus-visible .ln-check-box {
+  border-color: var(--ln-ink);
+  background: var(--ln-surface-hover);
+}
+
+.ln-check-btn:hover:not(:disabled) .ln-check-box svg,
+.ln-check-btn:focus-visible .ln-check-box svg {
+  opacity: 0.78;
+}
+
+.ln-check-btn:active:not(:disabled) .ln-check-box {
+  transform: scale(0.94);
+}
+
+.ln-check-btn.is-checked .ln-check-box {
+  border-color: var(--ln-emerald);
+  background: var(--ln-emerald);
+  color: #FFFFFF;
+}
+
+.ln-check-btn.is-checked .ln-check-box svg {
+  opacity: 1;
+}
+
+.ln-check-btn.is-checked:hover:not(:disabled) .ln-check-box {
+  opacity: 0.85;
+}
+
+.ln-archived-marker {
+  width: 24px;
+  height: 24px;
+  margin-top: 0;
+  color: var(--ln-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ln-row:hover {
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+}
+
+.ln-row.is-selected {
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+  box-shadow: inset 2px 0 0 var(--ln-accent);
+}
+
+.ln-row:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ln-accent);
+}
+
+.ln-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ln-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ln-prio-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border-radius: 0;
+  border: none;
+  background: transparent;
+  color: var(--ln-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ln-prio-badge.is-xhigh {
+  color: var(--ln-urgent);
+}
+
+.ln-prio-badge.is-high {
+  color: var(--ln-high);
+}
+
+.ln-prio-badge.is-medium {
+  color: var(--ln-accent);
+}
+
+.ln-prio-badge.is-low {
+  color: var(--ln-muted);
+}
+
+.ln-project-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 2px;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ln-project-badge.is-tone-0 {
+  background: var(--ln-pt0-bg);
+  color: var(--ln-pt0-fg);
+  border: 1px solid var(--ln-pt0-bd);
+}
+
+.ln-project-badge.is-tone-1 {
+  background: var(--ln-pt1-bg);
+  color: var(--ln-pt1-fg);
+  border: 1px solid var(--ln-pt1-bd);
+}
+
+.ln-project-badge.is-tone-2 {
+  background: var(--ln-pt2-bg);
+  color: var(--ln-pt2-fg);
+  border: 1px solid var(--ln-pt2-bd);
+}
+
+.ln-project-badge.is-tone-3 {
+  background: var(--ln-pt3-bg);
+  color: var(--ln-pt3-fg);
+  border: 1px solid var(--ln-pt3-bd);
+}
+
+.ln-project-badge.is-tone-4 {
+  background: var(--ln-pt4-bg);
+  color: var(--ln-pt4-fg);
+  border: 1px solid var(--ln-pt4-bd);
+}
+
+.ln-project-badge.is-tone-5 {
+  background: var(--ln-pt5-bg);
+  color: var(--ln-pt5-fg);
+  border: 1px solid var(--ln-pt5-bd);
+}
+
+.ln-row-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 550;
   line-height: 1.45;
-  color: var(--wb-muted);
-  text-decoration: line-through;
+  color: var(--ln-ink);
   word-break: break-word;
 }
 
-.bd-drawer-enter-active,
-.bd-drawer-leave-active {
+.ln-row.is-done .ln-row-title,
+.ln-row.is-archived .ln-row-title {
+  color: var(--ln-muted);
+}
+
+.ln-row-notes {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ln-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ln-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ln-thumb-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ln-thumb-btn {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 1px solid var(--ln-border-strong);
+  border-radius: 2px;
+  background: var(--ln-surface-subtle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ln-thumb-btn:hover {
+  border-color: var(--ln-accent);
+}
+
+.ln-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 2px;
+}
+
+.ln-thumb-more {
+  position: absolute;
+  inset: 0;
+  background: rgba(13, 14, 18, 0.65);
+  color: #FFFFFF;
+  font-family: var(--wb-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ln-row-time {
+  font-family: var(--wb-font-mono);
+  font-size: 11.5px;
+  color: var(--ln-muted);
+  white-space: nowrap;
+}
+
+/* Right Quiet Archive / Restore & Detail Panel Action Buttons */
+.ln-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ln-row-action-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  margin-top: -4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ln-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ln-row-action-btn.is-restore {
+  border-color: var(--ln-border);
+}
+
+.ln-row-action-btn:hover:not(:disabled) {
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+  color: var(--ln-ink);
+}
+
+.ln-row-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ln-btn {
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 3px;
+  font-size: 13px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+}
+
+.ln-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.ln-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ln-btn-complete {
+  border: 1px solid var(--ln-border-strong);
+  background: var(--ln-surface-elevated);
+  color: var(--ln-ink);
+  box-shadow: none;
+}
+
+.ln-btn-complete:hover:not(:disabled) {
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-muted);
+}
+
+.ln-btn-archive {
+  border: 1px solid var(--ln-border);
+  background: transparent;
+  color: var(--ln-muted);
+  box-shadow: none;
+}
+
+.ln-btn-archive:hover:not(:disabled) {
+  color: var(--ln-ink);
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+}
+
+.ln-btn-reopen {
+  border: 1px solid var(--ln-border-strong);
+  background: var(--ln-surface-elevated);
+  color: var(--ln-ink);
+}
+
+.ln-btn-reopen:hover:not(:disabled) {
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-accent);
+  color: var(--ln-accent);
+}
+
+/* Linear Right Detail Panel */
+.ln-detail-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ln-detail-panel {
+  width: min(520px, 100vw);
+  height: 100%;
+  background: var(--ln-surface);
+  color: var(--ln-ink);
+  border-left: 1px solid var(--ln-border-strong);
+  border-radius: 0;
+  box-shadow: var(--ln-panel-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ln-detail-head {
+  flex-shrink: 0;
+  height: 54px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--ln-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ln-detail-id-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ln-detail-status-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--ln-border);
+}
+
+.ln-detail-status-pill.is-todo {
+  background: var(--ln-accent-soft);
+  border-color: rgba(94, 106, 210, 0.35);
+  color: var(--ln-accent);
+}
+
+.ln-detail-status-pill.is-done {
+  background: var(--ln-emerald-soft);
+  border-color: rgba(58, 154, 110, 0.35);
+  color: var(--ln-emerald);
+}
+
+.ln-detail-status-pill.is-archived {
+  background: var(--ln-surface-subtle);
+  color: var(--ln-muted);
+}
+
+.ln-detail-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--ln-border);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ln-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ln-detail-close:hover {
+  color: var(--ln-ink);
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+}
+
+.ln-detail-actions {
+  flex-shrink: 0;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--ln-border);
+  background: var(--ln-canvas);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ln-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ln-inspector-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ln-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ln-detail-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ln-muted);
+}
+
+.ln-inspector-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--ln-border);
+  border-radius: 3px;
+  background: var(--ln-canvas);
+  color: var(--ln-ink);
+  font-size: 15px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ln-inspector-input.is-project {
+  height: 34px;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.ln-inspector-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--ln-border);
+  border-radius: 3px;
+  background: var(--ln-canvas);
+  color: var(--ln-ink);
+  font-size: 13.5px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ln-inspector-input:focus,
+.ln-inspector-textarea:focus {
+  border-color: var(--ln-accent);
+  background: var(--ln-surface);
+}
+
+.ln-inspector-prio-group {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ln-inspector-prio-btn {
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--ln-border);
+  border-radius: 3px;
+  background: var(--ln-canvas);
+  color: var(--ln-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ln-inspector-prio-btn:hover:not(.is-active) {
+  color: var(--ln-ink);
+  background: var(--ln-surface-hover);
+  border-color: var(--ln-border-strong);
+}
+
+.ln-inspector-prio-btn.is-xhigh.is-active {
+  background: var(--ln-urgent-soft);
+  border-color: rgba(229, 72, 77, 0.45);
+  color: var(--ln-urgent);
+}
+
+.ln-inspector-prio-btn.is-high.is-active {
+  background: var(--ln-high-soft);
+  border-color: rgba(242, 153, 74, 0.45);
+  color: var(--ln-high);
+}
+
+.ln-inspector-prio-btn.is-medium.is-active {
+  background: var(--ln-accent-soft);
+  border-color: rgba(94, 106, 210, 0.45);
+  color: var(--ln-accent);
+}
+
+.ln-inspector-prio-btn.is-low.is-active {
+  background: var(--ln-surface-subtle);
+  border-color: var(--ln-border-strong);
+  color: var(--ln-ink);
+}
+
+.ln-inspector-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ln-urgent);
+}
+
+.ln-inspector-savebtns {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ln-save-btn {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 3px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ln-save-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ln-save-btn.is-cancel {
+  border: 1px solid var(--ln-border-strong);
+  background: var(--ln-surface-elevated);
+  color: var(--ln-ink);
+}
+
+.ln-save-btn.is-cancel:hover:not(:disabled) {
+  background: var(--ln-surface-hover);
+}
+
+.ln-save-btn.is-save {
+  border: 1px solid rgba(94, 106, 210, 0.5);
+  background: var(--ln-accent);
+  color: #FFFFFF;
+}
+
+.ln-save-btn.is-save:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.ln-detail-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 10px;
+}
+
+.ln-gallery-btn {
+  aspect-ratio: 1;
+  padding: 0;
+  border: 1px solid var(--ln-border-strong);
+  border-radius: 2px;
+  background: var(--ln-canvas);
+  overflow: hidden;
+}
+
+.ln-gallery-btn:hover {
+  border-color: var(--ln-accent);
+}
+
+.ln-gallery-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 2px;
+}
+
+.ln-detail-meta {
+  border: 1px solid var(--ln-border);
+  border-radius: 2px;
+  background: var(--ln-canvas);
+  padding: 4px 14px;
+}
+
+.ln-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--ln-border);
+  font-size: 12.5px;
+}
+
+.ln-meta-row:last-child {
+  border-bottom: none;
+}
+
+.ln-meta-key {
+  color: var(--ln-muted);
+}
+
+.ln-meta-val {
+  font-family: var(--wb-font-mono);
+  font-size: 12px;
+  color: var(--ln-ink);
+  word-break: break-all;
+}
+
+.ln-drawer-enter-active,
+.ln-drawer-leave-active {
   transition: opacity 160ms ease;
 }
 
-.bd-drawer-enter-active .bd-drawer-panel,
-.bd-drawer-leave-active .bd-drawer-panel {
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+.ln-drawer-enter-active .ln-detail-panel,
+.ln-drawer-leave-active .ln-detail-panel {
+  transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.bd-drawer-enter-from,
-.bd-drawer-leave-to {
+.ln-drawer-enter-from,
+.ln-drawer-leave-to {
   opacity: 0;
 }
 
-.bd-drawer-enter-from .bd-drawer-panel,
-.bd-drawer-leave-to .bd-drawer-panel {
+.ln-drawer-enter-from .ln-detail-panel,
+.ln-drawer-leave-to .ln-detail-panel {
   transform: translateX(100%);
 }
 
-/* Sharp Lightbox Modal */
-.bd-lightbox {
+/* Linear Lightbox Modal */
+.ln-lightbox {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(0, 0, 0, 0.9);
+  background: rgba(9, 10, 14, 0.9);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
 }
 
-.bd-lightbox-arrow {
+.ln-lightbox-arrow {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
   z-index: 1;
   display: grid;
   place-items: center;
-  width: 42px;
-  height: 42px;
+  width: 40px;
+  height: 40px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 0;
-  background: rgba(0, 0, 0, 0.68);
-  color: #FFFFFF;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 3px;
+  background: rgba(19, 21, 27, 0.8);
+  color: #EEEFF2;
 }
 
-.bd-lightbox-arrow.is-prev {
+.ln-lightbox-arrow.is-prev {
   left: clamp(8px, 2vw, 32px);
 }
 
-.bd-lightbox-arrow.is-next {
+.ln-lightbox-arrow.is-next {
   right: clamp(8px, 2vw, 32px);
 }
 
-.bd-lightbox-arrow:hover {
-  background: rgba(0, 0, 0, 0.92);
-  border-color: rgba(255, 255, 255, 0.55);
+.ln-lightbox-arrow:hover {
+  background: rgba(29, 32, 42, 0.96);
+  border-color: rgba(255, 255, 255, 0.36);
 }
 
-.bd-lightbox-arrow:focus-visible {
-  outline: 2px solid #FFFFFF;
-  outline-offset: 2px;
-}
-
-.bd-lightbox-frame {
+.ln-lightbox-frame {
   max-width: 92vw;
   max-height: 92vh;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
-.bd-lightbox-img {
+.ln-lightbox-img {
   max-width: 92vw;
-  max-height: calc(92vh - 48px);
-  border: 1px solid #2F3336;
-  border-radius: 0;
+  max-height: calc(92vh - 52px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 2px;
   object-fit: contain;
 }
 
-.bd-lightbox-bar {
+.ln-lightbox-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  color: #E7E9EA;
+  color: #EEEFF2;
   font-size: 13px;
 }
 
-.bd-lightbox-name {
+.ln-lightbox-name {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2612,81 +2538,75 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.bd-lightbox-counter {
+.ln-lightbox-counter {
   font-family: var(--wb-font-mono);
   font-size: 12px;
-  color: #8B98A5;
+  color: #8A8F98;
   flex-shrink: 0;
 }
 
-.bd-lightbox-actions {
+.ln-lightbox-actions {
   display: flex;
   gap: 8px;
   flex-shrink: 0;
 }
 
-.bd-lightbox-btn {
-  border: 1px solid #464B50;
-  border-radius: 0;
-  background: #000000;
-  color: #E7E9EA;
+.ln-lightbox-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+  background: #13151B;
+  color: #EEEFF2;
   text-decoration: none;
-  padding: 5px 12px;
+  padding: 6px 12px;
   font-size: 12.5px;
+  font-weight: 550;
   line-height: 1.4;
 }
 
-.bd-lightbox-btn:hover {
-  border-color: #E7E9EA;
-  background: #16181C;
+.ln-lightbox-btn:hover {
+  border-color: rgba(255, 255, 255, 0.32);
+  background: #1D202A;
 }
 
 /* Responsive */
-@media (max-width: 920px) {
-  .bd-workspace {
-    border-left: none;
-    border-right: none;
-  }
-}
-
 @media (max-width: 720px) {
-  .bd-topbar {
+  .ln-topbar {
     flex-wrap: wrap;
-    gap: 10px;
     padding: 10px 14px;
+    gap: 10px;
   }
 
-  .bd-topbar-right {
+  .ln-topbar-left {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .ln-topbar-right {
     width: 100%;
   }
 
-  .bd-search-wrap {
+  .ln-search-wrap {
     flex: 1;
     width: auto;
   }
 
-  .bd-composer {
-    padding: 10px 14px;
+  .ln-filter-bar {
+    padding: 8px 14px;
   }
 
-  .bd-composer-row {
-    flex-wrap: wrap;
+  .ln-scroll-canvas {
+    padding: 12px 14px 24px;
   }
 
-  .bd-title-input {
-    flex: 1 1 100%;
+  .ln-row {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 14px;
   }
 
-  .bd-edit-top {
-    flex-wrap: wrap;
-  }
-
-  .bd-edit-title {
-    flex: 1 1 100%;
-  }
-
-  .bd-list-scroll {
-    padding: 12px 14px 20px;
+  .ln-detail-panel {
+    border-radius: 0;
   }
 }
 </style>

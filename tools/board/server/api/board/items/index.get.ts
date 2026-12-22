@@ -4,7 +4,8 @@ import {
   getBoardCounts,
   isValidBoardPriority,
   isValidBoardStatus,
-  listBoardItems
+  listBoardItems,
+  listBoardProjects
 } from '../../../lib/engine'
 
 function parseFilterParam<T extends string>(
@@ -30,6 +31,16 @@ function parseFilterParam<T extends string>(
   return values
 }
 
+function parseProjectFilter(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined
+  const parts = (Array.isArray(raw) ? raw : [raw])
+    .flatMap((entry) => (typeof entry === 'string' ? entry.split(',') : []))
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+
+  return parts.length > 0 ? parts : undefined
+}
+
 export default defineEventHandler(async (event) => {
   await ensureSqlitePragmas()
   const db = useSqliteDb(boardSchema)
@@ -41,15 +52,19 @@ export default defineEventHandler(async (event) => {
     isValidBoardPriority,
     '无效的优先级筛选值'
   )
+  const project = parseProjectFilter(query.project)
   const q = typeof query.q === 'string' ? query.q : undefined
+  const includeArchived = query.includeArchived === 'true' || query.includeArchived === '1'
 
-  const [items, counts] = await Promise.all([
-    listBoardItems(db, { status, priority, query: q, includeDone: true }),
-    getBoardCounts(db)
+  const [items, counts, projects] = await Promise.all([
+    listBoardItems(db, { status, priority, project, query: q, includeDone: true, includeArchived }),
+    getBoardCounts(db),
+    listBoardProjects(db)
   ])
 
   return {
     items,
-    counts
+    counts,
+    projects
   }
 })

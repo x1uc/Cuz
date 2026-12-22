@@ -22,6 +22,20 @@
       "when": 1797949743649,
       "tag": "0002_add_priority",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797952181573,
+      "tag": "0003_archive_only",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797953200000,
+      "tag": "0004_add_project",
+      "breakpoints": true
     }
   ]
 }
