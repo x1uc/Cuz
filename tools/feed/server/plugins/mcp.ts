@@ -584,14 +584,13 @@ export default defineNitroPlugin(() => {
     server.registerTool(
       'feed_archive_post',
       {
-        title: '归档或删除博文',
-        description: `${TIMELINE_RULE_PREFIX}默认软归档隐藏指定博文；传 hard=true 时物理删除并级联清理附件与 BLOB。`,
+        title: '归档时间线博文',
+        description: `${TIMELINE_RULE_PREFIX}软归档隐藏指定博文，不执行物理删除。`,
         inputSchema: {
-          id: z.string().min(1).describe('博文 ID'),
-          hard: z.boolean().optional().describe('是否物理删除（默认 false 软归档）')
+          id: z.string().min(1).describe('博文 ID')
         }
       },
-      async ({ id, hard }) => {
+      async ({ id }) => {
         await ensureSqlitePragmas()
         const db = useSqliteDb(feedSchema)
         const existing = await db.select({ id: feedPosts.id }).from(feedPosts).where(eq(feedPosts.id, id)).limit(1)
@@ -602,15 +601,10 @@ export default defineNitroPlugin(() => {
           }
         }
 
-        const hardDelete = Boolean(hard)
-        if (hardDelete) {
-          await db.delete(feedPosts).where(eq(feedPosts.id, id))
-        } else {
-          await db.update(feedPosts).set({ isArchived: true, updatedAt: new Date() }).where(eq(feedPosts.id, id))
-        }
+        await db.update(feedPosts).set({ isArchived: true, updatedAt: new Date() }).where(eq(feedPosts.id, id))
 
         return {
-          content: [{ type: 'text', text: JSON.stringify({ ok: true, id, hardDelete }, null, 2) }]
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, id, archived: true }, null, 2) }]
         }
       }
     )

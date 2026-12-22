@@ -1,9 +1,12 @@
 <script setup lang="ts">
 useHead({ title: '时间线 - Workbench' })
 
+type FeedAttachmentKind = 'image' | 'video' | 'audio' | 'document' | 'other'
+type FeedFilter = 'all' | 'pinned' | 'insight' | 'image' | 'video' | 'audio' | 'document'
+
 interface FeedAttachment {
   id: string
-  kind: 'image' | 'video' | 'audio' | 'document' | 'other'
+  kind: FeedAttachmentKind
   originalName: string
   mimeType: string
   sizeBytes: number
@@ -43,32 +46,29 @@ interface PostsResponse {
   hasMore: boolean
 }
 
-interface PendingFile {
-  key: string
-  file: File
-  kind: 'image' | 'video' | 'audio' | 'document' | 'other'
-  previewUrl?: string
-}
-
 const PAGE_SIZE = 30
 const USER_AVATAR = '/avatar.jpg'
 
+const FILTER_OPTIONS: ReadonlyArray<{ key: FeedFilter; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'pinned', label: '置顶' },
+  { key: 'insight', label: 'AI 见解' },
+  { key: 'image', label: '图片' },
+  { key: 'video', label: '视频' },
+  { key: 'audio', label: '音频' },
+  { key: 'document', label: '文档' }
+]
+
 const searchInput = ref('')
 const activeQuery = ref('')
+const activeFilter = ref<FeedFilter>('all')
 const items = ref<FeedPost[]>([])
 const total = ref(0)
 const hasMore = ref(false)
 const isLoadingMore = ref(false)
+const isRefreshing = ref(false)
+const archivingIds = ref<Set<string>>(new Set())
 const loadError = ref<string | null>(null)
-
-const draftContent = ref('')
-const pendingFiles = ref<PendingFile[]>([])
-const isSubmitting = ref(false)
-const submitError = ref<string | null>(null)
-const isDragging = ref(false)
-const mediaInputRef = ref<HTMLInputElement | null>(null)
-const docInputRef = ref<HTMLInputElement | null>(null)
-const textareaRef = ref<HTMLTextAreaElement | null>(null)
 
 const lightboxState = ref<{ images: FeedAttachment[]; index: number } | null>(null)
 const lightboxImage = computed(() => {
@@ -89,12 +89,9 @@ const stepLightbox = (delta: number) => {
     index: (lightboxState.value.index + delta + len) % len
   }
 }
+
 const activeInsightPostId = ref<string | null>(null)
 const cachedInsightPost = ref<FeedPost | null>(null)
-
-const showInsightDraft = ref(false)
-const draftInsight = ref('')
-const draftInsightModel = ref('claude-sonnet-4')
 
 const hasInsight = (post: FeedPost) => Boolean(post.aiInsight)
 
@@ -115,19 +112,29 @@ const toggleInsight = (post: FeedPost) => {
   activeInsightPostId.value = activeInsightPostId.value === post.id ? null : post.id
 }
 
-const autoResizeTextarea = () => {
-  const el = textareaRef.value
-  if (!el) return
-  el.style.height = 'auto'
-  el.style.height = `${Math.min(el.scrollHeight, 260)}px`
-}
+const buildQueryParams = (offset = 0) => ({
+  q: activeQuery.value || undefined,
+  pinned: activeFilter.value === 'pinned' ? 'true' : undefined,
+  hasInsight: activeFilter.value === 'insight' ? 'true' : undefined,
+  kind: activeFilter.value === 'image'
+    || activeFilter.value === 'video'
+    || activeFilter.value === 'audio'
+    || activeFilter.value === 'document'
+    ? activeFilter.value
+    : undefined,
+  limit: PAGE_SIZE,
+  offset
+})
 
-const { data: initialData, pending: isInitialLoading, refresh } = await useFetch<PostsResponse>('/api/feed/posts', {
-  query: computed(() => ({
-    q: activeQuery.value || undefined,
-    limit: PAGE_SIZE,
-    offset: 0
-  }))
+const querySignature = () => JSON.stringify(buildQueryParams(0))
+
+const {
+  data: initialData,
+  pending: isInitialLoading,
+  error: fetchError,
+  refresh
+} = await useFetch<PostsResponse>('/api/feed/posts', {
+  query: computed(() => buildQueryParams(0))
 })
 
 watch(
@@ -142,6 +149,16 @@ watch(
   { immediate: true }
 )
 
+watch(
+  fetchError,
+  (err) => {
+    if (err) {
+      loadError.value = '加载时间线失败，请稍后重试。'
+    }
+  },
+  { immediate: true }
+)
+
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(searchInput, (val) => {
   if (searchTimer) clearTimeout(searchTimer)
@@ -150,21 +167,52 @@ watch(searchInput, (val) => {
   }, 240)
 })
 
-const canSubmit = computed(() => {
-  return !isSubmitting.value && (draftContent.value.trim().length > 0 || pendingFiles.value.length > 0)
-})
+const setFilter = (filter: FeedFilter) => {
+  if (activeFilter.value === filter) return
+  loadError.value = null
+  activeFilter.value = filter
+}
+
+const resetFilters = () => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchInput.value = ''
+  activeQuery.value = ''
+  activeFilter.value = 'all'
+  loadError.value = null
+}
+
+const hasActiveFilters = computed(() => Boolean(activeQuery.value) || activeFilter.value !== 'all')
+
+const refreshFeed = async () => {
+  if (isRefreshing.value) return
+  isRefreshing.value = true
+  loadError.value = null
+  try {
+    await refresh()
+    if (fetchError.value) {
+      loadError.value = '刷新时间线失败，请稍后重试。'
+    } else if (initialData.value) {
+      items.value = initialData.value.items
+      total.value = initialData.value.total
+      hasMore.value = initialData.value.hasMore
+    }
+  } catch {
+    loadError.value = '刷新时间线失败，请稍后重试。'
+  } finally {
+    isRefreshing.value = false
+  }
+}
 
 const loadMore = async () => {
   if (isLoadingMore.value || !hasMore.value) return
   isLoadingMore.value = true
+  loadError.value = null
+  const sig = querySignature()
   try {
     const res = await $fetch<PostsResponse>('/api/feed/posts', {
-      query: {
-        q: activeQuery.value || undefined,
-        limit: PAGE_SIZE,
-        offset: items.value.length
-      }
+      query: buildQueryParams(items.value.length)
     })
+    if (sig !== querySignature()) return
     items.value = [...items.value, ...res.items]
     total.value = res.total
     hasMore.value = res.hasMore
@@ -175,160 +223,12 @@ const loadMore = async () => {
   }
 }
 
-const inferClientKind = (file: File): PendingFile['kind'] => {
-  const mime = (file.type || '').toLowerCase()
-  const ext = file.name.split('.').pop()?.toLowerCase() || ''
-  if (mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg'].includes(ext)) return 'image'
-  if (mime.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v', 'ogv'].includes(ext)) return 'video'
-  if (mime.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac'].includes(ext)) return 'audio'
-  if (mime === 'application/pdf' || ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) return 'document'
-  return 'other'
-}
-
-const addFiles = (fileList: FileList | File[]) => {
-  const next: PendingFile[] = []
-  for (const file of Array.from(fileList)) {
-    const kind = inferClientKind(file)
-    next.push({
-      key: `${file.name}-${file.size}-${Date.now()}-${Math.random()}`,
-      file,
-      kind,
-      previewUrl: kind === 'image' ? URL.createObjectURL(file) : undefined
-    })
-  }
-  pendingFiles.value = [...pendingFiles.value, ...next]
-}
-
-const removePendingFile = (key: string) => {
-  const target = pendingFiles.value.find((f) => f.key === key)
-  if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
-  pendingFiles.value = pendingFiles.value.filter((f) => f.key !== key)
-}
-
-const clearPendingFiles = () => {
-  for (const item of pendingFiles.value) {
-    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
-  }
-  pendingFiles.value = []
-}
-
-const onFileInputChange = (event: Event) => {
-  const input = event.target as HTMLInputElement
-  if (input.files && input.files.length > 0) {
-    addFiles(input.files)
-    input.value = ''
-  }
-}
-
-const onDrop = (event: DragEvent) => {
-  isDragging.value = false
-  if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
-    addFiles(event.dataTransfer.files)
-  }
-}
-
-const onPaste = (event: ClipboardEvent) => {
-  const pastedFiles = event.clipboardData?.files
-  if (pastedFiles && pastedFiles.length > 0) {
-    addFiles(pastedFiles)
-  }
-}
-
-const onTextareaKeydown = (event: KeyboardEvent) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && canSubmit.value) {
-    event.preventDefault()
-    submitPost()
-  }
-}
-
-const submitPost = async () => {
-  if (!canSubmit.value) return
-  isSubmitting.value = true
-  submitError.value = null
-
-  try {
-    const form = new FormData()
-    form.append('content', draftContent.value.trim())
-    form.append('source', 'web')
-    if (draftInsight.value.trim()) {
-      form.append('aiInsight', draftInsight.value.trim())
-      if (draftInsightModel.value.trim()) {
-        form.append('aiInsightModel', draftInsightModel.value.trim())
-      }
-    }
-    for (const item of pendingFiles.value) {
-      form.append('files', item.file, item.file.name)
-    }
-
-    const res = await $fetch<{ item: FeedPost }>('/api/feed/posts', {
-      method: 'POST',
-      body: form
-    })
-
-    draftContent.value = ''
-    draftInsight.value = ''
-    showInsightDraft.value = false
-    if (textareaRef.value) textareaRef.value.style.height = 'auto'
-    clearPendingFiles()
-
-    if (activeQuery.value) {
-      await refresh()
-    } else {
-      const pinnedCount = items.value.filter((p) => p.isPinned).length
-      const nextList = items.value.slice()
-      nextList.splice(pinnedCount, 0, res.item)
-      items.value = nextList
-      total.value += 1
-    }
-  } catch (err: unknown) {
-    const message = (err as { data?: { statusMessage?: string }; statusMessage?: string })?.data?.statusMessage
-      || (err as { statusMessage?: string })?.statusMessage
-      || '发布失败，请检查文件大小后重试。'
-    submitError.value = message
-  } finally {
-    isSubmitting.value = false
-  }
-}
-
-const edits = reactive<Record<string, { text: string; saving: boolean; error: string }>>({})
-
-const saveContent = async (post: FeedPost) => {
-  const draft = edits[post.id]
-  if (!draft || draft.saving) return
-  const content = draft.text.trim()
-  if (!content && !post.attachments.length) {
-    draft.error = '纯文字帖子需要保留正文。'
-    return
-  }
-  draft.saving = true
-  draft.error = ''
-  try {
-    const { item } = await $fetch<{ item: FeedPost }>(`/api/feed/posts/${post.id}`, {
-      method: 'PATCH',
-      body: { content }
-    })
-    post.content = item.content
-    post.updatedAt = item.updatedAt
-    delete edits[post.id]
-  } catch {
-    draft.error = '保存失败，请重试。'
-    draft.saving = false
-  }
-}
-
-const togglePin = async (post: FeedPost) => {
-  try {
-    await $fetch(`/api/feed/posts/${post.id}`, {
-      method: 'PATCH',
-      body: { isPinned: !post.isPinned }
-    })
-    await refresh()
-  } catch {
-    loadError.value = '更新置顶状态失败。'
-  }
-}
-
 const archivePost = async (post: FeedPost) => {
+  if (archivingIds.value.has(post.id)) return
+  const next = new Set(archivingIds.value)
+  next.add(post.id)
+  archivingIds.value = next
+  loadError.value = null
   try {
     await $fetch(`/api/feed/posts/${post.id}`, {
       method: 'DELETE'
@@ -338,8 +238,15 @@ const archivePost = async (post: FeedPost) => {
     if (activeInsightPostId.value === post.id) {
       activeInsightPostId.value = null
     }
+    if (cachedInsightPost.value?.id === post.id) {
+      cachedInsightPost.value = null
+    }
   } catch {
     loadError.value = '归档失败，请稍后重试。'
+  } finally {
+    const after = new Set(archivingIds.value)
+    after.delete(post.id)
+    archivingIds.value = after
   }
 }
 
@@ -432,8 +339,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer)
   window.removeEventListener('keydown', onGlobalKeydown)
-  clearPendingFiles()
 })
 </script>
 
@@ -445,168 +352,88 @@ onBeforeUnmount(() => {
         <header class="xf-topbar">
           <div class="xf-topbar-title">
             <h1>时间线</h1>
-            <span v-if="total > 0" class="xf-topbar-count">{{ total }}</span>
+            <span v-if="total > 0" class="xf-topbar-count">{{ total }} 条</span>
           </div>
 
-          <label class="xf-search">
-            <svg
-              viewBox="0 0 24 24"
-              width="15"
-              height="15"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="square"
-              class="xf-search-icon"
-              aria-hidden="true"
+          <div class="xf-topbar-actions">
+            <label class="xf-search">
+              <svg
+                viewBox="0 0 24 24"
+                width="15"
+                height="15"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="square"
+                class="xf-search-icon"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                v-model="searchInput"
+                type="search"
+                class="xf-search-input"
+                placeholder="搜索正文、评论或附件"
+                aria-label="搜索时间线"
+                @keydown.esc="searchInput = ''"
+              >
+              <button
+                v-if="searchInput"
+                type="button"
+                class="xf-search-clear"
+                aria-label="清空搜索"
+                @click="searchInput = ''"
+              >
+                ×
+              </button>
+            </label>
+
+            <button
+              type="button"
+              class="xf-refresh-btn"
+              :disabled="isRefreshing || isInitialLoading"
+              title="刷新时间线"
+              aria-label="刷新时间线"
+              @click="refreshFeed"
             >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
-            <input
-              v-model="searchInput"
-              type="search"
-              class="xf-search-input"
-              placeholder="搜索正文或附件"
-            >
-          </label>
+              <svg
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="square"
+                :class="{ 'is-spinning': isRefreshing }"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>{{ isRefreshing ? '刷新中' : '刷新' }}</span>
+            </button>
+          </div>
         </header>
 
-        <!-- Always-visible Twitter-style Composer Box -->
-        <form
-          class="xf-composer"
-          :class="{ 'is-dragging': isDragging }"
-          @submit.prevent="submitPost"
-          @dragover.prevent="isDragging = true"
-          @dragleave.prevent="isDragging = false"
-          @drop.prevent="onDrop"
-        >
-          <div class="xf-avatar">
-            <img :src="USER_AVATAR" alt="我的头像" class="xf-avatar-img">
-          </div>
+        <!-- Read-only Filter Strip -->
+        <div class="xf-filter-strip" role="tablist" aria-label="时间线筛选">
+          <button
+            v-for="opt in FILTER_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="tab"
+            :aria-selected="activeFilter === opt.key"
+            class="xf-filter-tab"
+            :class="{ 'is-active': activeFilter === opt.key }"
+            @click="setFilter(opt.key)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
 
-          <div class="xf-composer-main">
-            <textarea
-              ref="textareaRef"
-              v-model="draftContent"
-              rows="2"
-              class="xf-textarea"
-              placeholder="有什么新鲜想法？支持直接粘贴图片或拖入音视频、PDF、Word、Excel..."
-              @input="autoResizeTextarea"
-              @paste="onPaste"
-              @keydown="onTextareaKeydown"
-            />
-
-            <div v-if="pendingFiles.length > 0" class="xf-pending-grid">
-              <div v-for="pf in pendingFiles" :key="pf.key" class="xf-pending-item">
-                <img v-if="pf.previewUrl" :src="pf.previewUrl" :alt="pf.file.name" class="xf-pending-thumb">
-                <span v-else class="xf-pending-tag">{{ pf.kind.toUpperCase() }}</span>
-                <span class="xf-pending-name">{{ pf.file.name }}</span>
-                <span class="xf-pending-size">{{ formatFileSize(pf.file.size) }}</span>
-                <button
-                  type="button"
-                  class="xf-pending-del"
-                  aria-label="移除附件"
-                  @click="removePendingFile(pf.key)"
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-
-            <div v-if="showInsightDraft" class="xf-insight-draft">
-              <div class="xf-insight-draft-head">
-                <span>预设 AI 见解（可选，供测试）</span>
-                <input
-                  v-model="draftInsightModel"
-                  type="text"
-                  class="xf-insight-model-input"
-                  placeholder="模型名，如 claude-sonnet-4"
-                >
-              </div>
-              <textarea
-                v-model="draftInsight"
-                rows="2"
-                class="xf-insight-draft-text"
-                placeholder="输入 AI 预先准备好的见解内容..."
-              />
-            </div>
-
-            <p v-if="submitError" class="xf-error">{{ submitError }}</p>
-
-            <div class="xf-composer-footer">
-              <div class="xf-composer-actions">
-                <input
-                  ref="mediaInputRef"
-                  type="file"
-                  multiple
-                  accept="image/*,video/*,audio/*"
-                  class="xf-hidden-input"
-                  @change="onFileInputChange"
-                >
-                <button
-                  type="button"
-                  class="xf-icon-btn"
-                  title="添加图片、视频或音频"
-                  aria-label="添加图片、视频或音频"
-                  @click="mediaInputRef?.click()"
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="16" />
-                    <circle cx="8.5" cy="9.5" r="1.5" />
-                    <path d="m21 15-5-5-6 6-2-2-5 5" />
-                  </svg>
-                </button>
-
-                <input
-                  ref="docInputRef"
-                  type="file"
-                  multiple
-                  accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,application/pdf"
-                  class="xf-hidden-input"
-                  @change="onFileInputChange"
-                >
-                <button
-                  type="button"
-                  class="xf-icon-btn"
-                  title="添加 PDF / Word / Excel 文档"
-                  aria-label="添加 PDF、Word 或 Excel 文档"
-                  @click="docInputRef?.click()"
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
-                    <path d="M6 3h9l5 5v13H6V3z" />
-                    <path d="M14 3v6h6" />
-                    <path d="M9.5 13h5" />
-                    <path d="M9.5 16.5h5" />
-                  </svg>
-                </button>
-
-                <button
-                  type="button"
-                  class="xf-icon-btn"
-                  :class="{ 'is-active': showInsightDraft }"
-                  title="附带 AI 见解（测试用）"
-                  aria-label="附带 AI 见解"
-                  @click="showInsightDraft = !showInsightDraft"
-                >
-                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
-                    <path d="M12 3 14.5 9.5 21 12 14.5 14.5 12 21 9.5 14.5 3 12 9.5 9.5 12 3Z" />
-                  </svg>
-                </button>
-              </div>
-
-              <button
-                type="submit"
-                class="xf-post-btn"
-                :disabled="!canSubmit"
-              >
-                {{ isSubmitting ? '发布中' : '发布' }}
-              </button>
-            </div>
-          </div>
-        </form>
-
-        <p v-if="loadError" class="xf-banner-error">{{ loadError }}</p>
+        <p v-if="loadError" class="xf-banner-error" role="alert">{{ loadError }}</p>
 
         <!-- Feed Stream -->
         <div v-if="isInitialLoading && items.length === 0" class="xf-empty">
@@ -614,16 +441,18 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else-if="items.length === 0" class="xf-empty">
-          <template v-if="activeQuery">
-            <p class="xf-empty-title">没有匹配「{{ activeQuery }}」的记录</p>
-            <button type="button" class="xf-outline-btn" @click="searchInput = ''">
-              清空搜索
+          <template v-if="hasActiveFilters">
+            <p class="xf-empty-title">
+              {{ activeQuery ? `没有匹配「${activeQuery}」的记录` : '当前筛选下暂无记录' }}
+            </p>
+            <button type="button" class="xf-outline-btn" @click="resetFilters">
+              重置筛选
             </button>
           </template>
           <template v-else>
-            <p class="xf-empty-title">时间线还是空的</p>
+            <p class="xf-empty-title">暂无时间线记录</p>
             <p class="xf-empty-desc">
-              在上方直接发一条文字、图片、音视频或文档，或让你的 AI 助手调用 <code>POST /api/feed/posts</code> 写入。
+              暂无时间线记录，可通过微信或 Telegram 发送带 timeline 的消息添加
             </p>
           </template>
         </div>
@@ -694,75 +523,24 @@ onBeforeUnmount(() => {
                   </button>
 
                   <button
-                    v-if="!edits[post.id]"
                     type="button"
-                    class="xf-post-icon-btn"
-                    :title="post.userComment ? '编辑原帖正文' : '编辑正文'"
-                    :aria-label="post.userComment ? '编辑原帖正文' : '编辑正文'"
-                    @click="edits[post.id] = { text: post.content, saving: false, error: '' }"
-                  >
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
-                      <path d="m4 16 13-13 4 4L8 20l-5 1zM14 6l4 4" />
-                    </svg>
-                  </button>
-
-                  <button
-                    type="button"
-                    class="xf-post-icon-btn"
-                    :class="{ 'is-active': post.isPinned }"
-                    :title="post.isPinned ? '取消置顶' : '置顶'"
-                    :aria-label="post.isPinned ? '取消置顶' : '置顶'"
-                    @click="togglePin(post)"
-                  >
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
-                      <path d="M5 4h14" />
-                      <path d="M12 8v12" />
-                      <path d="m7.5 12.5 4.5-4.5 4.5 4.5" />
-                    </svg>
-                  </button>
-
-                  <button
-                    type="button"
-                    class="xf-post-icon-btn is-danger"
+                    class="xf-post-archive-btn"
+                    :disabled="archivingIds.has(post.id)"
                     title="归档"
                     aria-label="归档"
                     @click="archivePost(post)"
                   >
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" aria-hidden="true">
                       <rect x="3" y="4" width="18" height="4" />
                       <path d="M5 8v12h14V8" />
                       <path d="M9.5 13h5" />
                     </svg>
+                    <span>{{ archivingIds.has(post.id) ? '归档中' : '归档' }}</span>
                   </button>
                 </div>
               </header>
 
-              <form
-                v-if="edits[post.id]"
-                class="xf-edit"
-                @submit.prevent="saveContent(post)"
-                @keydown.esc.stop="!edits[post.id].saving && delete edits[post.id]"
-              >
-                <textarea
-                  v-model="edits[post.id].text"
-                  class="xf-textarea"
-                  aria-label="帖子正文"
-                  placeholder="添加正文"
-                  rows="4"
-                  :readonly="edits[post.id].saving"
-                  @vue:mounted="({ el }) => el.focus()"
-                  @keydown.ctrl.enter.prevent="saveContent(post)"
-                  @keydown.meta.enter.prevent="saveContent(post)"
-                />
-                <p v-if="edits[post.id].error" class="xf-error" role="alert">{{ edits[post.id].error }}</p>
-                <div class="xf-edit-actions">
-                  <button type="button" class="xf-outline-btn" :disabled="edits[post.id].saving" @click="delete edits[post.id]">取消</button>
-                  <button type="submit" class="xf-post-btn" :disabled="edits[post.id].saving">
-                    {{ edits[post.id].saving ? '保存中…' : '保存' }}
-                  </button>
-                </div>
-              </form>
-              <div v-else-if="post.content" class="xf-post-text">{{ post.content }}</div>
+              <div v-if="post.content" class="xf-post-text">{{ post.content }}</div>
 
               <!-- Images -->
               <div
@@ -802,8 +580,10 @@ onBeforeUnmount(() => {
                 <div v-for="aud in getAudios(post)" :key="aud.id" class="xf-media-box xf-audio-box">
                   <div class="xf-audio-meta">
                     <span class="xf-audio-name">{{ aud.originalName }}</span>
-                    <a :href="aud.downloadUrl" download @click.stop>下载原音</a>
-                    <span class="xf-audio-size">{{ formatFileSize(aud.sizeBytes) }}</span>
+                    <div class="xf-audio-meta-right">
+                      <a :href="aud.downloadUrl" download class="xf-audio-download" @click.stop>下载原音</a>
+                      <span class="xf-audio-size">{{ formatFileSize(aud.sizeBytes) }}</span>
+                    </div>
                   </div>
                   <audio :src="aud.url" controls preload="metadata" class="xf-audio-el" />
                   <p v-if="aud.transcript" class="xf-transcript">{{ aud.transcript }}</p>
@@ -861,14 +641,14 @@ onBeforeUnmount(() => {
               :disabled="isLoadingMore"
               @click="loadMore"
             >
-              {{ isLoadingMore ? '加载中...' : '加载更多' }}
+              {{ isLoadingMore ? '加载中...' : `加载更多（${items.length} / ${total}）` }}
             </button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Right-side Expandable AI Insight Panel -->
+    <!-- Right-side Expandable Read-Only AI Insight Panel -->
     <div
       class="xf-insight-shell"
       :class="{ 'is-open': isInsightOpen }"
@@ -953,7 +733,7 @@ onBeforeUnmount(() => {
             :aria-label="direction < 0 ? '上一张' : '下一张'"
             @click="stepLightbox(direction)"
           >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
               <path :d="direction < 0 ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7'" />
             </svg>
           </button>
@@ -1019,13 +799,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
 }
 
 .xf-topbar-title {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .xf-topbar-title h1 {
@@ -1039,6 +820,13 @@ onBeforeUnmount(() => {
   font-family: var(--wb-font-mono);
   font-size: 12px;
   color: var(--wb-muted);
+}
+
+.xf-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .xf-search {
@@ -1057,19 +845,116 @@ onBeforeUnmount(() => {
 .xf-search-input {
   width: 220px;
   height: 32px;
-  padding: 0 10px 0 32px;
+  padding: 0 26px 0 32px;
   border: 1px solid var(--wb-border);
   border-radius: 0;
   background: var(--wb-surface-subtle);
   font-size: 13px;
   outline: none;
-  transition: border-color 120ms ease, width 150ms ease;
+  transition: border-color 120ms ease, width 150ms ease, background-color 120ms ease;
+}
+
+.xf-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
 }
 
 .xf-search-input:focus {
   width: 260px;
   border-color: var(--wb-accent);
   background: var(--wb-surface);
+}
+
+.xf-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--wb-muted);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xf-search-clear:hover {
+  color: var(--wb-ink);
+}
+
+.xf-refresh-btn {
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--wb-border);
+  border-radius: 0;
+  background: var(--wb-surface);
+  color: var(--wb-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.xf-refresh-btn:hover:not(:disabled) {
+  border-color: var(--wb-border-strong);
+  background: var(--wb-hover);
+}
+
+.xf-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.xf-refresh-btn svg.is-spinning {
+  animation: xf-spin 700ms linear infinite;
+}
+
+@keyframes xf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.xf-filter-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--wb-border);
+  background: var(--wb-surface-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.xf-filter-tab {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--wb-border);
+  border-radius: 0;
+  background: var(--wb-surface);
+  color: var(--wb-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.xf-filter-tab:hover {
+  color: var(--wb-ink);
+  border-color: var(--wb-border-strong);
+}
+
+.xf-filter-tab.is-active {
+  background: var(--wb-pill-active-bg);
+  color: var(--wb-pill-active-fg);
+  border-color: var(--wb-pill-active-bg);
+  font-weight: 600;
 }
 
 .xf-avatar {
@@ -1091,218 +976,12 @@ onBeforeUnmount(() => {
   object-position: center 25%;
 }
 
-.xf-composer {
-  display: flex;
-  gap: 14px;
-  padding: 16px 18px 12px;
-  border-bottom: 1px solid var(--wb-border);
-  background: var(--wb-surface);
-  transition: background-color 120ms ease;
-}
-
-.xf-composer.is-dragging {
-  background: var(--wb-accent-soft);
-}
-
-.xf-composer-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.xf-textarea {
-  width: 100%;
-  border: none;
-  background: transparent;
-  resize: none;
-  min-height: 54px;
-  padding: 4px 0;
-  font-size: 16px;
-  line-height: 1.55;
-  color: var(--wb-ink);
-  outline: none;
-}
-
-.xf-textarea::placeholder {
-  color: var(--wb-muted);
-}
-
-.xf-pending-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.xf-pending-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 100%;
-  padding: 4px 8px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface-subtle);
-  font-size: 12px;
-}
-
-.xf-pending-thumb {
-  width: 24px;
-  height: 24px;
-  object-fit: cover;
-  border-radius: 0;
-}
-
-.xf-pending-tag {
-  font-family: var(--wb-font-mono);
-  font-size: 10.5px;
-  color: var(--wb-accent);
-  font-weight: 600;
-}
-
-.xf-pending-name {
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.xf-pending-size {
-  color: var(--wb-muted);
-}
-
-.xf-pending-del {
-  border: none;
-  background: transparent;
-  color: var(--wb-muted);
-  font-size: 15px;
-  line-height: 1;
-  padding: 0 2px;
-}
-
-.xf-pending-del:hover {
-  color: var(--wb-danger);
-}
-
-.xf-insight-draft {
-  border: 1px solid var(--wb-border);
-  background: var(--wb-surface-subtle);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.xf-insight-draft-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--wb-muted);
-}
-
-.xf-insight-model-input {
-  width: 190px;
-  height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  font-family: var(--wb-font-mono);
-  font-size: 12px;
-  outline: none;
-}
-
-.xf-insight-model-input:focus {
-  border-color: var(--wb-accent);
-}
-
-.xf-insight-draft-text {
-  width: 100%;
-  border: 1px solid var(--wb-border);
-  border-radius: 0;
-  background: var(--wb-surface);
-  padding: 8px 10px;
-  font-size: 13.5px;
-  line-height: 1.55;
-  resize: none;
-  outline: none;
-}
-
-.xf-insight-draft-text:focus {
-  border-color: var(--wb-accent);
-}
-
-.xf-composer-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 8px;
-  border-top: 1px solid var(--wb-border);
-}
-
-.xf-composer-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.xf-hidden-input {
-  display: none;
-}
-
-.xf-icon-btn {
-  width: 34px;
-  height: 34px;
-  border: 1px solid transparent;
-  border-radius: 0;
-  background: transparent;
-  color: var(--wb-accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.xf-icon-btn:hover,
-.xf-icon-btn.is-active {
-  background: var(--wb-accent-soft);
-  border-color: var(--wb-border);
-}
-
-.xf-post-btn {
-  border: none;
-  border-radius: 0;
-  background: var(--wb-btn-primary-bg);
-  color: var(--wb-btn-primary-fg);
-  height: 34px;
-  padding: 0 20px;
-  font-size: 13.5px;
-  font-weight: 700;
-  transition: background-color 120ms ease, opacity 120ms ease;
-}
-
-.xf-post-btn:hover:not(:disabled) {
-  background: var(--wb-btn-primary-hover);
-}
-
-.xf-post-btn:disabled {
-  opacity: 0.42;
-  cursor: default;
-}
-
-.xf-error,
 .xf-banner-error {
   margin: 0;
-  font-size: 13px;
-  color: var(--wb-danger);
-}
-
-.xf-banner-error {
   padding: 10px 18px;
   border-bottom: 1px solid var(--wb-border);
+  font-size: 13px;
+  color: var(--wb-danger);
 }
 
 .xf-empty {
@@ -1327,15 +1006,6 @@ onBeforeUnmount(() => {
   max-width: 48ch;
   font-size: 13.5px;
   line-height: 1.65;
-}
-
-.xf-empty-desc code {
-  font-family: var(--wb-font-mono);
-  font-size: 12.5px;
-  padding: 1px 5px;
-  border: 1px solid var(--wb-border);
-  background: var(--wb-surface-subtle);
-  color: var(--wb-ink);
 }
 
 .xf-feed {
@@ -1437,31 +1107,30 @@ onBeforeUnmount(() => {
   background: var(--wb-accent-soft);
 }
 
-.xf-post-icon-btn.is-danger:hover {
-  color: var(--wb-danger);
-  border-color: var(--wb-danger-border);
+.xf-post-archive-btn {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--wb-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--wb-muted);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
-.xf-edit .xf-textarea {
-  display: block;
-  field-sizing: content;
-  min-height: 90px;
-  max-height: 50vh;
-  resize: vertical;
-  padding: 8px;
-  border: 1px solid var(--wb-border-strong);
+.xf-post-archive-btn:hover:not(:disabled) {
+  color: var(--wb-ink);
+  border-color: var(--wb-border-strong);
   background: var(--wb-surface);
 }
 
-.xf-edit .xf-textarea:focus {
-  border-color: var(--wb-accent);
-}
-
-.xf-edit-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 8px;
+.xf-post-archive-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .xf-thread-line {
@@ -1542,6 +1211,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: zoom-in;
 }
 
 .xf-image-el {
@@ -1580,9 +1250,17 @@ onBeforeUnmount(() => {
 
 .xf-audio-meta {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   font-size: 13px;
+}
+
+.xf-audio-meta-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .xf-audio-name {
@@ -1590,6 +1268,16 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.xf-audio-download {
+  color: var(--wb-accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.xf-audio-download:hover {
+  text-decoration: underline;
 }
 
 .xf-audio-size {
@@ -1609,6 +1297,8 @@ onBeforeUnmount(() => {
   font-size: 13px;
   line-height: 1.6;
   color: var(--wb-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .xf-file-box {
@@ -1727,8 +1417,13 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.xf-outline-btn:hover {
+.xf-outline-btn:hover:not(:disabled) {
   background: var(--wb-hover);
+}
+
+.xf-outline-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* Right-side Expandable AI Insight Panel */
@@ -1935,7 +1630,7 @@ onBeforeUnmount(() => {
   height: 44px;
   padding: 0;
   border: 1px solid rgb(255 255 255 / 25%);
-  border-radius: 50%;
+  border-radius: 0;
   background: rgb(0 0 0 / 60%);
   color: white;
   cursor: pointer;
@@ -2024,9 +1719,20 @@ onBeforeUnmount(() => {
     border-right: none;
   }
 
+  .xf-topbar-actions {
+    flex: 1;
+    justify-content: flex-end;
+  }
+
+  .xf-search {
+    min-width: 0;
+    flex: 1;
+    max-width: 170px;
+  }
+
   .xf-search-input,
   .xf-search-input:focus {
-    width: 150px;
+    width: 100%;
   }
 }
 </style>

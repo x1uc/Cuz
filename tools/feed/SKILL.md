@@ -29,7 +29,7 @@ summary: 个人想法、多媒体博文流与 AI 见解（单文件 SQLite 持�
 - `feed_list_posts`：按 `q`（支持搜正文、作者名/handle、见解、附件名）、`since`/`until`、`source`、`kind`、`hasAttachments`、`hasInsight` 检索（默认返回省 Token 的 `markdown`，可传 `format: "json"`）。
 - `feed_get_post`：按 `id` 读取单篇完整博文与附件列表。
 - `feed_update_post`：更新正文、置顶、作者/原帖链接，或补写 `aiInsight` / `aiInsightModel`。
-- `feed_archive_post`：软归档（或 `hard: true` 级联物理删除）。
+- `feed_archive_post`：软归档隐藏指定博文（不执行物理删除）。
 
 ### HTTP REST 接口（备用）
 
@@ -92,9 +92,9 @@ curl -X POST "{{BASE_URL}}/api/feed/posts" \
 
 JSON body 支持任意子集：`{ "content", "isPinned", "sourceUrl", "authorName", "authorHandle", "authorAvatar", "aiInsight", "aiInsightModel", "aiInsightAt" }`。
 
-#### 5. 归档或删除：`DELETE {{BASE_URL}}/api/feed/posts/:id`
+#### 5. 归档：`DELETE {{BASE_URL}}/api/feed/posts/:id`
 
-默认执行软归档（`is_archived = 1`）；加 `?hard=true` 执行物理删除并级联清理附件与 BLOB。
+仅执行软归档（`is_archived = 1`），不物理删除数据与附件。
 
 #### 6. 读取媒体与附件：`GET {{BASE_URL}}/api/feed/media/:id`
 

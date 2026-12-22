@@ -11,22 +11,15 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: '缺少博文 ID' })
   }
 
-  const query = getQuery(event)
-  const hardDelete = query.hard === 'true' || query.hard === '1'
-
   const existing = await db.select({ id: feedPosts.id }).from(feedPosts).where(eq(feedPosts.id, id)).limit(1)
   if (!existing[0]) {
     throw createError({ statusCode: 404, statusMessage: '未找到对应博文' })
   }
 
-  if (hardDelete) {
-    await db.delete(feedPosts).where(eq(feedPosts.id, id))
-  } else {
-    await db
-      .update(feedPosts)
-      .set({ isArchived: true, updatedAt: new Date() })
-      .where(eq(feedPosts.id, id))
-  }
+  await db
+    .update(feedPosts)
+    .set({ isArchived: true, updatedAt: new Date() })
+    .where(eq(feedPosts.id, id))
 
-  return { ok: true, id, hardDelete }
+  return { ok: true, id, archived: true }
 })
