@@ -25,6 +25,7 @@ interface BoardItem {
   status: BoardStatus
   priority: BoardPriority
   isArchived: boolean
+  sortOrder: number
   completedAt: string | null
   createdAt: string
   updatedAt: string
@@ -67,14 +68,15 @@ const PRIORITY_RANK: Record<BoardPriority, number> = {
   low: 3
 }
 
-const PROJECT_TONE_COUNT = 6
+const PROJECT_TONE_COUNT = 16
 
-const projectTone = (name: string): number => {
-  let h = 0
+const hashProjectName = (name: string): number => {
+  let h = 2166136261
   for (let i = 0; i < name.length; i += 1) {
-    h = ((h * 31) + name.charCodeAt(i)) >>> 0
+    h ^= name.charCodeAt(i)
+    h = Math.imul(h, 16777619)
   }
-  return h % PROJECT_TONE_COUNT
+  return h >>> 0
 }
 
 const isValidPriority = (val: unknown): val is BoardPriority =>
@@ -86,12 +88,15 @@ const normalizeItem = (item: BoardItem): BoardItem => ({
   status: item.status === 'done' ? 'done' : 'todo',
   priority: isValidPriority(item.priority) ? item.priority : 'medium',
   isArchived: Boolean(item.isArchived),
+  sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : 0,
   attachments: Array.isArray(item.attachments) ? item.attachments : []
 })
 
 const sortTabItems = (list: BoardItem[], tab: ViewTab): BoardItem[] => {
   return [...list].sort((a, b) => {
     if (tab === 'todo') {
+      const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+      if (orderDiff !== 0) return orderDiff
       const rankDiff = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
       if (rankDiff !== 0) return rankDiff
       return Date.parse(a.createdAt) - Date.parse(b.createdAt)
@@ -113,6 +118,42 @@ const {
 })
 
 const items = ref<BoardItem[]>([])
+
+const projectToneMap = computed<Map<string, number>>(() => {
+  const earliestByProject = new Map<string, number>()
+  for (const item of items.value) {
+    const name = item.project?.trim()
+    if (!name) continue
+    const ts = Date.parse(item.createdAt) || 0
+    const prev = earliestByProject.get(name)
+    if (prev === undefined || ts < prev) {
+      earliestByProject.set(name, ts)
+    }
+  }
+
+  const ordered = Array.from(earliestByProject.entries())
+    .sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[0].localeCompare(b[0])))
+    .map(([name]) => name)
+
+  const used = new Set<number>()
+  const map = new Map<string, number>()
+  for (const name of ordered) {
+    let slot = hashProjectName(name) % PROJECT_TONE_COUNT
+    if (used.size < PROJECT_TONE_COUNT) {
+      while (used.has(slot)) {
+        slot = (slot + 5) % PROJECT_TONE_COUNT
+      }
+      used.add(slot)
+    }
+    map.set(name, slot)
+  }
+  return map
+})
+
+const projectTone = (name: string): number => {
+  const trimmed = name.trim()
+  return projectToneMap.value.get(trimmed) ?? (hashProjectName(trimmed) % PROJECT_TONE_COUNT)
+}
 const errorMsg = ref<string | null>(null)
 const isRefreshing = ref(false)
 const activeTab = ref<ViewTab>('todo')
@@ -130,8 +171,16 @@ const draftTitle = ref('')
 const draftProject = ref('')
 const draftNotes = ref('')
 const draftPriority = ref<BoardPriority>('medium')
-const isSavingDetail = ref(false)
 const detailEditError = ref<string | null>(null)
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+let draftRevision = 0
+
+const clearSaveTimer = () => {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+}
 
 const knownProjects = computed<string[]>(() => {
   const seen = new Set<string>()
@@ -154,6 +203,8 @@ const knownProjects = computed<string[]>(() => {
 })
 
 const syncDraftFromItem = (item: BoardItem | null) => {
+  clearSaveTimer()
+  draftRevision += 1
   if (!item) {
     draftTitle.value = ''
     draftProject.value = ''
@@ -168,20 +219,6 @@ const syncDraftFromItem = (item: BoardItem | null) => {
   draftPriority.value = item.priority
   detailEditError.value = null
 }
-
-const isDetailDirty = computed<boolean>(() => {
-  const cur = detailItem.value
-  if (!cur) return false
-  const cleanTitle = draftTitle.value.trim()
-  const cleanProject = draftProject.value.trim() || null
-  const cleanNotes = draftNotes.value.trim() || null
-  return (
-    cleanTitle !== cur.title ||
-    cleanProject !== (cur.project ?? null) ||
-    cleanNotes !== (cur.notes ?? null) ||
-    draftPriority.value !== cur.priority
-  )
-})
 
 watch(
   detailItemId,
@@ -348,6 +385,130 @@ const archiveItem = (item: BoardItem) =>
 const unarchiveItem = (item: BoardItem) =>
   patchItem(item, { isArchived: false }, '取消归档失败')
 
+// Custom drag-and-drop & Alt+Arrow reordering (active todo tab without search query)
+const canReorder = computed<boolean>(
+  () => activeTab.value === 'todo' && !normalizedQuery.value && filteredItems.value.length > 1
+)
+const draggingId = ref<string | null>(null)
+const dropTarget = ref<{ id: string; position: 'before' | 'after' } | null>(null)
+const isReordering = ref(false)
+
+const commitVisibleReorder = async (nextVisibleOrder: BoardItem[]) => {
+  const fullList = [...currentTabItems.value]
+  const visibleIds = new Set(nextVisibleOrder.map((item) => item.id))
+  const slots: number[] = []
+  for (let i = 0; i < fullList.length; i += 1) {
+    if (visibleIds.has(fullList[i]!.id)) slots.push(i)
+  }
+  for (let idx = 0; idx < slots.length; idx += 1) {
+    fullList[slots[idx]!] = nextVisibleOrder[idx]!
+  }
+
+  const orderedIds = fullList.map((item) => item.id)
+  if (orderedIds.length === 0) return
+
+  const orderMap = new Map<string, number>()
+  orderedIds.forEach((id, index) => orderMap.set(id, index + 1))
+
+  const snapshot = items.value.map((cur) => ({ ...cur, attachments: [...cur.attachments] }))
+  errorMsg.value = null
+  isReordering.value = true
+
+  items.value = items.value.map((cur) => {
+    const nextOrder = orderMap.get(cur.id)
+    return nextOrder !== undefined ? { ...cur, sortOrder: nextOrder } : cur
+  })
+
+  try {
+    const res = await $fetch<{ items: BoardItem[] }>('/api/board/items/reorder', {
+      method: 'POST',
+      body: { orderedIds }
+    })
+    const serverById = new Map(res.items.map((item) => [item.id, normalizeItem(item)]))
+    items.value = items.value.map((cur) => serverById.get(cur.id) ?? cur)
+  } catch (err) {
+    items.value = snapshot
+    errorMsg.value = extractErrorMessage(err, '调整任务排序失败')
+  } finally {
+    isReordering.value = false
+  }
+}
+
+const onRowDragStart = (item: BoardItem, event: DragEvent) => {
+  if (!canReorder.value || isReordering.value) {
+    event.preventDefault()
+    return
+  }
+  const targetEl = event.target as HTMLElement | null
+  if (targetEl?.closest('button, input, textarea, a')) {
+    event.preventDefault()
+    return
+  }
+  draggingId.value = item.id
+  dropTarget.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', item.id)
+  }
+}
+
+const onRowDragOver = (item: BoardItem, event: DragEvent) => {
+  if (!canReorder.value || !draggingId.value || draggingId.value === item.id) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  dropTarget.value = { id: item.id, position }
+}
+
+const onRowDragLeave = (item: BoardItem, event: DragEvent) => {
+  const el = event.currentTarget as HTMLElement | null
+  const related = event.relatedTarget as Node | null
+  if (el && related && el.contains(related)) return
+  if (dropTarget.value?.id === item.id) {
+    dropTarget.value = null
+  }
+}
+
+const onRowDragEnd = () => {
+  draggingId.value = null
+  dropTarget.value = null
+}
+
+const onRowDrop = async (targetItem: BoardItem) => {
+  const sourceId = draggingId.value
+  const currentDrop = dropTarget.value
+  draggingId.value = null
+  dropTarget.value = null
+
+  if (!canReorder.value || isReordering.value || !sourceId || sourceId === targetItem.id) return
+
+  const visible = [...filteredItems.value]
+  const fromIndex = visible.findIndex((entry) => entry.id === sourceId)
+  const rawToIndex = visible.findIndex((entry) => entry.id === targetItem.id)
+  if (fromIndex < 0 || rawToIndex < 0) return
+
+  const [moved] = visible.splice(fromIndex, 1)
+  if (!moved) return
+  const adjustedTargetIndex = visible.findIndex((entry) => entry.id === targetItem.id)
+  const insertIndex = currentDrop?.position === 'after' ? adjustedTargetIndex + 1 : adjustedTargetIndex
+  visible.splice(insertIndex, 0, moved)
+
+  await commitVisibleReorder(visible)
+}
+
+const moveRowByOffset = async (item: BoardItem, delta: -1 | 1) => {
+  if (!canReorder.value || isReordering.value) return
+  const visible = [...filteredItems.value]
+  const index = visible.findIndex((entry) => entry.id === item.id)
+  const nextIndex = index + delta
+  if (index < 0 || nextIndex < 0 || nextIndex >= visible.length) return
+  const [moved] = visible.splice(index, 1)
+  if (!moved) return
+  visible.splice(nextIndex, 0, moved)
+  await commitVisibleReorder(visible)
+}
+
 const formatShortTimestamp = (iso: string): string => {
   const dt = new Date(iso)
   if (Number.isNaN(dt.getTime())) return ''
@@ -373,76 +534,137 @@ const formatFullTimestamp = (iso: string): string => {
   return `${y}-${m}-${d} ${hh}:${mm}`
 }
 
+const persistDetailPatch = async (
+  targetId: string,
+  payload: {
+    title: string
+    project: string | null
+    notes: string | null
+    priority: BoardPriority
+  },
+  expectedRevision?: number
+) => {
+  const current = items.value.find((entry) => entry.id === targetId)
+  if (!current) return
+  if (
+    payload.title === current.title &&
+    payload.project === (current.project ?? null) &&
+    payload.notes === (current.notes ?? null) &&
+    payload.priority === current.priority
+  ) {
+    return
+  }
+
+  const snapshot = { ...current, attachments: [...current.attachments] }
+  const nowIso = new Date().toISOString()
+  items.value = items.value.map((cur) =>
+    cur.id === targetId
+      ? {
+          ...cur,
+          ...payload,
+          updatedAt: nowIso
+        }
+      : cur
+  )
+
+  try {
+    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${targetId}`, {
+      method: 'PATCH',
+      body: payload
+    })
+    const updated = normalizeItem(res.item)
+    const superseded =
+      detailItemId.value === targetId &&
+      expectedRevision !== undefined &&
+      draftRevision !== expectedRevision
+    if (!superseded) {
+      items.value = items.value.map((cur) => (cur.id === updated.id ? updated : cur))
+    }
+  } catch (err) {
+    const superseded =
+      detailItemId.value === targetId &&
+      expectedRevision !== undefined &&
+      draftRevision !== expectedRevision
+    if (!superseded) {
+      items.value = items.value.map((cur) => (cur.id === targetId ? snapshot : cur))
+      detailEditError.value = extractErrorMessage(err, '自动保存失败')
+    }
+  }
+}
+
+const flushDetailSave = (options?: {
+  target?: BoardItem | null
+  allowEmptyTitleRestore?: boolean
+}) => {
+  clearSaveTimer()
+  const target = options?.target !== undefined ? options.target : detailItem.value
+  if (!target) return
+
+  const title = draftTitle.value.trim()
+  if (!title) {
+    if (options?.allowEmptyTitleRestore) {
+      draftTitle.value = target.title
+      detailEditError.value = null
+    } else {
+      detailEditError.value = '任务标题不能为空'
+    }
+    return
+  }
+
+  const project = draftProject.value.trim() || null
+  const notes = draftNotes.value.trim() || null
+  const priority = draftPriority.value
+  const rev = draftRevision
+  detailEditError.value = null
+
+  void persistDetailPatch(target.id, { title, project, notes, priority }, rev)
+}
+
+const scheduleDetailSave = () => {
+  draftRevision += 1
+  detailEditError.value = null
+  clearSaveTimer()
+  saveTimer = setTimeout(() => {
+    void flushDetailSave()
+  }, 450)
+}
+
+const selectDraftPriority = (priority: BoardPriority) => {
+  draftPriority.value = priority
+  draftRevision += 1
+  void flushDetailSave()
+}
+
 const openDetail = (item: BoardItem) => {
+  if (detailItem.value && detailItem.value.id !== item.id) {
+    flushDetailSave({ target: detailItem.value, allowEmptyTitleRestore: true })
+  }
   detailItemId.value = item.id
   syncDraftFromItem(item)
 }
 
 const closeDetail = () => {
+  if (detailItem.value) {
+    flushDetailSave({ target: detailItem.value, allowEmptyTitleRestore: true })
+  }
+  clearSaveTimer()
   detailItemId.value = null
   detailEditError.value = null
 }
 
-const resetDetailDraft = () => {
-  syncDraftFromItem(detailItem.value)
-}
-
-const saveDetailEdit = async () => {
-  const target = detailItem.value
-  if (!target || isSavingDetail.value) return
-
-  const title = draftTitle.value.trim()
-  if (!title) {
-    detailEditError.value = '任务标题不能为空'
-    return
-  }
-  const project = draftProject.value.trim() || null
-  const notes = draftNotes.value.trim() || null
-  const priority = draftPriority.value
-
-  if (
-    title === target.title &&
-    project === (target.project ?? null) &&
-    notes === (target.notes ?? null) &&
-    priority === target.priority
-  ) {
-    detailEditError.value = null
-    return
-  }
-
-  isSavingDetail.value = true
-  detailEditError.value = null
-  errorMsg.value = null
-
-  try {
-    const res = await $fetch<{ item: BoardItem }>(`/api/board/items/${target.id}`, {
-      method: 'PATCH',
-      body: { title, project, notes, priority }
-    })
-    const updated = normalizeItem(res.item)
-    items.value = items.value.map((cur) => (cur.id === updated.id ? updated : cur))
-    syncDraftFromItem(updated)
-  } catch (err) {
-    detailEditError.value = extractErrorMessage(err, '保存修改失败')
-  } finally {
-    isSavingDetail.value = false
-  }
-}
-
 const onDetailFieldKeydown = (e: KeyboardEvent) => {
   if (e.isComposing) return
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-    e.preventDefault()
-    void saveDetailEdit()
-    return
-  }
   if (e.key === 'Escape') {
     e.preventDefault()
     e.stopPropagation()
-    if (isDetailDirty.value) {
-      resetDetailDraft()
-    } else {
-      closeDetail()
+    closeDetail()
+    return
+  }
+  if (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement)) {
+    e.preventDefault()
+    flushDetailSave()
+    if (e.target instanceof HTMLElement) {
+      e.target.blur()
     }
   }
 }
@@ -487,11 +709,7 @@ const onWindowKeydown = (e: KeyboardEvent) => {
 
   if (detailItemId.value && e.key === 'Escape') {
     e.preventDefault()
-    if (isDetailDirty.value) {
-      resetDetailDraft()
-    } else {
-      closeDetail()
-    }
+    closeDetail()
   }
 }
 
@@ -500,6 +718,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (detailItem.value) {
+    flushDetailSave({ target: detailItem.value, allowEmptyTitleRestore: true })
+  }
+  clearSaveTimer()
   window.removeEventListener('keydown', onWindowKeydown)
 })
 </script>
@@ -742,13 +964,42 @@ onBeforeUnmount(() => {
             :class="{
               'is-selected': detailItemId === item.id,
               'is-done': item.status === 'done' && !item.isArchived,
-              'is-archived': item.isArchived
+              'is-archived': item.isArchived,
+              'is-reorderable': canReorder,
+              'is-dragging': draggingId === item.id,
+              'is-drop-before': dropTarget?.id === item.id && dropTarget.position === 'before',
+              'is-drop-after': dropTarget?.id === item.id && dropTarget.position === 'after'
             }"
+            :draggable="canReorder && !isReordering"
             role="button"
             tabindex="0"
             @click="openDetail(item)"
             @keydown.enter.self.prevent="openDetail(item)"
+            @keydown.alt.up.self.prevent="moveRowByOffset(item, -1)"
+            @keydown.alt.down.self.prevent="moveRowByOffset(item, 1)"
+            @dragstart="onRowDragStart(item, $event)"
+            @dragover.prevent="onRowDragOver(item, $event)"
+            @dragleave="onRowDragLeave(item, $event)"
+            @drop.prevent="onRowDrop(item)"
+            @dragend="onRowDragEnd"
           >
+            <!-- Subtle Drag Handle -->
+            <span
+              v-if="canReorder"
+              class="ln-drag-handle"
+              title="拖拽调整排序（聚焦后也可 Alt+↑/↓）"
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 12 16" width="12" height="14" fill="currentColor">
+                <circle cx="3.5" cy="3.5" r="1.15" />
+                <circle cx="8.5" cy="3.5" r="1.15" />
+                <circle cx="3.5" cy="8" r="1.15" />
+                <circle cx="8.5" cy="8" r="1.15" />
+                <circle cx="3.5" cy="12.5" r="1.15" />
+                <circle cx="8.5" cy="12.5" r="1.15" />
+              </svg>
+            </span>
+
             <!-- Left Generous-Hit-Target Completion Checkbox / Archived Marker -->
             <button
               v-if="activeTab === 'todo'"
@@ -850,14 +1101,6 @@ onBeforeUnmount(() => {
                   </svg>
                 </span>
 
-                <span
-                  v-if="item.project"
-                  class="ln-project-badge"
-                  :class="`is-tone-${projectTone(item.project)}`"
-                >
-                  {{ item.project }}
-                </span>
-
                 <!-- Title -->
                 <h2 class="ln-row-title">{{ item.title }}</h2>
               </div>
@@ -902,8 +1145,16 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Right Side Quiet Archive / Restore Action -->
-            <div class="ln-row-actions" @click.stop>
+            <!-- Right Side Project Tag & Quiet Archive / Restore Action -->
+            <div class="ln-row-actions">
+              <span
+                v-if="item.project"
+                class="ln-project-badge"
+                :class="`is-tone-${projectTone(item.project)}`"
+              >
+                {{ item.project }}
+              </span>
+
               <button
                 v-if="activeTab !== 'archived'"
                 type="button"
@@ -1056,6 +1307,8 @@ onBeforeUnmount(() => {
                   type="text"
                   class="ln-inspector-input"
                   placeholder="任务标题"
+                  @input="scheduleDetailSave"
+                  @blur="flushDetailSave()"
                   @keydown="onDetailFieldKeydown"
                 >
               </div>
@@ -1069,6 +1322,9 @@ onBeforeUnmount(() => {
                   list="ln-project-options"
                   class="ln-inspector-input is-project"
                   placeholder="项目名称（可选）"
+                  @input="scheduleDetailSave"
+                  @change="flushDetailSave()"
+                  @blur="flushDetailSave()"
                   @keydown="onDetailFieldKeydown"
                 >
                 <datalist id="ln-project-options">
@@ -1085,7 +1341,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="ln-inspector-prio-btn"
                     :class="[`is-${opt.value}`, { 'is-active': draftPriority === opt.value }]"
-                    @click="draftPriority = opt.value"
+                    @click="selectDraftPriority(opt.value)"
                   >
                     <svg
                       v-if="opt.value === 'xhigh'"
@@ -1148,6 +1404,8 @@ onBeforeUnmount(() => {
                   class="ln-inspector-textarea"
                   rows="5"
                   placeholder="添加备注..."
+                  @input="scheduleDetailSave"
+                  @blur="flushDetailSave()"
                   @keydown="onDetailFieldKeydown"
                 />
               </div>
@@ -1155,25 +1413,6 @@ onBeforeUnmount(() => {
               <p v-if="detailEditError" class="ln-inspector-error" role="alert">
                 {{ detailEditError }}
               </p>
-
-              <div class="ln-inspector-savebtns">
-                <button
-                  type="button"
-                  class="ln-save-btn is-cancel"
-                  :disabled="!isDetailDirty || isSavingDetail"
-                  @click="resetDetailDraft"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  class="ln-save-btn is-save"
-                  :disabled="!isDetailDirty || !draftTitle.trim() || isSavingDetail"
-                  @click="saveDetailEdit"
-                >
-                  {{ isSavingDetail ? '保存中...' : '保存' }}
-                </button>
-              </div>
 
               <div v-if="detailItem.attachments.length > 0" class="ln-detail-section">
                 <div class="ln-detail-label">附图 ({{ detailItem.attachments.length }})</div>
@@ -1315,6 +1554,36 @@ onBeforeUnmount(() => {
   --ln-pt5-bg: rgba(139, 108, 232, 0.11);
   --ln-pt5-fg: #6442B8;
   --ln-pt5-bd: rgba(139, 108, 232, 0.24);
+  --ln-pt6-bg: rgba(15, 118, 110, 0.11);
+  --ln-pt6-fg: #0F766E;
+  --ln-pt6-bd: rgba(15, 118, 110, 0.24);
+  --ln-pt7-bg: rgba(234, 88, 12, 0.11);
+  --ln-pt7-fg: #C2410C;
+  --ln-pt7-bd: rgba(234, 88, 12, 0.24);
+  --ln-pt8-bg: rgba(37, 99, 235, 0.11);
+  --ln-pt8-fg: #1D4ED8;
+  --ln-pt8-bd: rgba(37, 99, 235, 0.24);
+  --ln-pt9-bg: rgba(101, 163, 13, 0.12);
+  --ln-pt9-fg: #4D7C0F;
+  --ln-pt9-bd: rgba(101, 163, 13, 0.26);
+  --ln-pt10-bg: rgba(192, 38, 211, 0.11);
+  --ln-pt10-fg: #A21CAF;
+  --ln-pt10-bd: rgba(192, 38, 211, 0.24);
+  --ln-pt11-bg: rgba(202, 138, 4, 0.13);
+  --ln-pt11-fg: #92610A;
+  --ln-pt11-bd: rgba(202, 138, 4, 0.27);
+  --ln-pt12-bg: rgba(8, 145, 178, 0.11);
+  --ln-pt12-fg: #0E7490;
+  --ln-pt12-bd: rgba(8, 145, 178, 0.24);
+  --ln-pt13-bg: rgba(225, 29, 72, 0.11);
+  --ln-pt13-fg: #BE123C;
+  --ln-pt13-bd: rgba(225, 29, 72, 0.24);
+  --ln-pt14-bg: rgba(79, 70, 229, 0.11);
+  --ln-pt14-fg: #4338CA;
+  --ln-pt14-bd: rgba(79, 70, 229, 0.24);
+  --ln-pt15-bg: rgba(147, 51, 234, 0.11);
+  --ln-pt15-fg: #7E22CE;
+  --ln-pt15-bd: rgba(147, 51, 234, 0.24);
   --ln-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
   --ln-panel-shadow: -8px 0 32px rgba(15, 23, 42, 0.12);
 }
@@ -1359,6 +1628,36 @@ onBeforeUnmount(() => {
   --ln-pt5-bg: rgba(149, 117, 222, 0.18);
   --ln-pt5-fg: #C7B3FF;
   --ln-pt5-bd: rgba(149, 117, 222, 0.30);
+  --ln-pt6-bg: rgba(45, 212, 191, 0.17);
+  --ln-pt6-fg: #5EEAD4;
+  --ln-pt6-bd: rgba(45, 212, 191, 0.30);
+  --ln-pt7-bg: rgba(251, 146, 60, 0.18);
+  --ln-pt7-fg: #FDA47E;
+  --ln-pt7-bd: rgba(251, 146, 60, 0.30);
+  --ln-pt8-bg: rgba(96, 165, 250, 0.18);
+  --ln-pt8-fg: #93C5FD;
+  --ln-pt8-bd: rgba(96, 165, 250, 0.30);
+  --ln-pt9-bg: rgba(163, 230, 53, 0.16);
+  --ln-pt9-fg: #BEF264;
+  --ln-pt9-bd: rgba(163, 230, 53, 0.28);
+  --ln-pt10-bg: rgba(232, 121, 249, 0.17);
+  --ln-pt10-fg: #F0ABFC;
+  --ln-pt10-bd: rgba(232, 121, 249, 0.30);
+  --ln-pt11-bg: rgba(251, 191, 36, 0.17);
+  --ln-pt11-fg: #FCD34D;
+  --ln-pt11-bd: rgba(251, 191, 36, 0.30);
+  --ln-pt12-bg: rgba(34, 211, 238, 0.17);
+  --ln-pt12-fg: #67E8F9;
+  --ln-pt12-bd: rgba(34, 211, 238, 0.30);
+  --ln-pt13-bg: rgba(251, 113, 133, 0.18);
+  --ln-pt13-fg: #FDA4AF;
+  --ln-pt13-bd: rgba(251, 113, 133, 0.30);
+  --ln-pt14-bg: rgba(129, 140, 248, 0.18);
+  --ln-pt14-fg: #A5B4FC;
+  --ln-pt14-bd: rgba(129, 140, 248, 0.30);
+  --ln-pt15-bg: rgba(192, 132, 252, 0.18);
+  --ln-pt15-fg: #D8B4FE;
+  --ln-pt15-bd: rgba(192, 132, 252, 0.30);
   --ln-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   --ln-panel-shadow: -12px 0 40px rgba(0, 0, 0, 0.55);
 }
@@ -1732,6 +2031,7 @@ onBeforeUnmount(() => {
 }
 
 .ln-row {
+  position: relative;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -1741,8 +2041,53 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ln-border);
   border-radius: 2px;
   cursor: pointer;
-  transition: background-color 110ms ease, border-color 110ms ease;
+  transition: background-color 110ms ease, border-color 110ms ease, opacity 120ms ease;
   outline: none;
+}
+
+.ln-row.is-dragging {
+  opacity: 0.42;
+}
+
+.ln-row.is-drop-before::before,
+.ln-row.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--ln-accent);
+  pointer-events: none;
+}
+
+.ln-row.is-drop-before::before {
+  top: -8px;
+}
+
+.ln-row.is-drop-after::after {
+  bottom: -8px;
+}
+
+.ln-drag-handle {
+  width: 14px;
+  height: 22px;
+  margin: 1px 0 0 -6px;
+  color: var(--ln-muted);
+  opacity: 0.24;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: grab;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.ln-row:hover .ln-drag-handle {
+  opacity: 0.78;
+}
+
+.ln-row:active .ln-drag-handle {
+  cursor: grabbing;
 }
 
 .ln-check-btn {
@@ -1935,6 +2280,66 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ln-pt5-bd);
 }
 
+.ln-project-badge.is-tone-6 {
+  background: var(--ln-pt6-bg);
+  color: var(--ln-pt6-fg);
+  border: 1px solid var(--ln-pt6-bd);
+}
+
+.ln-project-badge.is-tone-7 {
+  background: var(--ln-pt7-bg);
+  color: var(--ln-pt7-fg);
+  border: 1px solid var(--ln-pt7-bd);
+}
+
+.ln-project-badge.is-tone-8 {
+  background: var(--ln-pt8-bg);
+  color: var(--ln-pt8-fg);
+  border: 1px solid var(--ln-pt8-bd);
+}
+
+.ln-project-badge.is-tone-9 {
+  background: var(--ln-pt9-bg);
+  color: var(--ln-pt9-fg);
+  border: 1px solid var(--ln-pt9-bd);
+}
+
+.ln-project-badge.is-tone-10 {
+  background: var(--ln-pt10-bg);
+  color: var(--ln-pt10-fg);
+  border: 1px solid var(--ln-pt10-bd);
+}
+
+.ln-project-badge.is-tone-11 {
+  background: var(--ln-pt11-bg);
+  color: var(--ln-pt11-fg);
+  border: 1px solid var(--ln-pt11-bd);
+}
+
+.ln-project-badge.is-tone-12 {
+  background: var(--ln-pt12-bg);
+  color: var(--ln-pt12-fg);
+  border: 1px solid var(--ln-pt12-bd);
+}
+
+.ln-project-badge.is-tone-13 {
+  background: var(--ln-pt13-bg);
+  color: var(--ln-pt13-fg);
+  border: 1px solid var(--ln-pt13-bd);
+}
+
+.ln-project-badge.is-tone-14 {
+  background: var(--ln-pt14-bg);
+  color: var(--ln-pt14-fg);
+  border: 1px solid var(--ln-pt14-bd);
+}
+
+.ln-project-badge.is-tone-15 {
+  background: var(--ln-pt15-bg);
+  color: var(--ln-pt15-fg);
+  border: 1px solid var(--ln-pt15-bd);
+}
+
 .ln-row-title {
   margin: 0;
   font-size: 14.5px;
@@ -2019,18 +2424,18 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* Right Quiet Archive / Restore & Detail Panel Action Buttons */
+/* Right Side Project Tag, Quiet Archive / Restore & Detail Panel Action Buttons */
 .ln-row-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
   flex-shrink: 0;
+  margin-top: -4px;
 }
 
 .ln-row-action-btn {
   min-height: 32px;
   padding: 0 10px;
-  margin-top: -4px;
   border: 1px solid transparent;
   border-radius: 3px;
   background: transparent;
@@ -2341,47 +2746,6 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 12.5px;
   color: var(--ln-urgent);
-}
-
-.ln-inspector-savebtns {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.ln-save-btn {
-  height: 30px;
-  padding: 0 13px;
-  border-radius: 3px;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.ln-save-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.ln-save-btn.is-cancel {
-  border: 1px solid var(--ln-border-strong);
-  background: var(--ln-surface-elevated);
-  color: var(--ln-ink);
-}
-
-.ln-save-btn.is-cancel:hover:not(:disabled) {
-  background: var(--ln-surface-hover);
-}
-
-.ln-save-btn.is-save {
-  border: 1px solid rgba(94, 106, 210, 0.5);
-  background: var(--ln-accent);
-  color: #FFFFFF;
-}
-
-.ln-save-btn.is-save:hover:not(:disabled) {
-  filter: brightness(1.08);
 }
 
 .ln-detail-gallery {

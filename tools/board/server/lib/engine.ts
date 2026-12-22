@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { asc, eq, inArray } from 'drizzle-orm'
+import { and, asc, eq, inArray } from 'drizzle-orm'
 import type { LibSQLDatabase } from 'drizzle-orm/libsql'
 import * as boardSchema from '../db/schema'
 import {
@@ -74,6 +74,7 @@ export interface SerializedBoardItem {
   status: BoardStatus
   priority: BoardPriority
   isArchived: boolean
+  sortOrder: number
   completedAt: string | null
   createdAt: string
   updatedAt: string
@@ -188,6 +189,7 @@ export function serializeBoardItem(
     status: row.status,
     priority: row.priority,
     isArchived: Boolean(row.isArchived),
+    sortOrder: row.sortOrder ?? 0,
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -242,6 +244,9 @@ function compareBoardRows(a: BoardItemRow, b: BoardItemRow): number {
     if (updatedDiff !== 0) return updatedDiff
     return a.id.localeCompare(b.id)
   }
+
+  const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+  if (orderDiff !== 0) return orderDiff
 
   const priorityDiff =
     (BOARD_PRIORITY_RANK[a.priority] ?? BOARD_PRIORITY_RANK.medium) -
@@ -423,6 +428,35 @@ export async function createBoardItem(
   const now = new Date()
 
   const { row, insertedAtts } = await db.transaction(async (tx) => {
+    let newSortOrder = 0
+    const rowsToReindex: Array<{ id: string; sortOrder: number }> = []
+
+    if (status === 'todo') {
+      const activeTodo = await tx
+        .select()
+        .from(boardItems)
+        .where(and(eq(boardItems.isArchived, false), eq(boardItems.status, 'todo')))
+
+      if (activeTodo.some((existingRow) => (existingRow.sortOrder ?? 0) > 0)) {
+        const sortedExisting = [...activeTodo].sort(compareBoardRows)
+        let insertAt = 0
+        for (let i = 0; i < sortedExisting.length; i += 1) {
+          if (BOARD_PRIORITY_RANK[sortedExisting[i]!.priority] <= BOARD_PRIORITY_RANK[priority]) {
+            insertAt = i + 1
+          }
+        }
+
+        newSortOrder = insertAt + 1
+        for (let i = 0; i < sortedExisting.length; i += 1) {
+          const targetOrder = i < insertAt ? i + 1 : i + 2
+          const existingRow = sortedExisting[i]!
+          if ((existingRow.sortOrder ?? 0) !== targetOrder) {
+            rowsToReindex.push({ id: existingRow.id, sortOrder: targetOrder })
+          }
+        }
+      }
+    }
+
     const itemRow: BoardItemRow = {
       id: generateBoardId(),
       title,
@@ -431,10 +465,17 @@ export async function createBoardItem(
       status,
       priority,
       isArchived: false,
-      sortOrder: 0,
+      sortOrder: newSortOrder,
       completedAt: status === 'done' ? now : null,
       createdAt: now,
       updatedAt: now
+    }
+
+    for (const reindex of rowsToReindex) {
+      await tx
+        .update(boardItems)
+        .set({ sortOrder: reindex.sortOrder })
+        .where(eq(boardItems.id, reindex.id))
     }
 
     await tx.insert(boardItems).values(itemRow)
@@ -522,6 +563,21 @@ export async function updateBoardItem(
 
   if (patch.isArchived !== undefined) {
     updates.isArchived = patch.isArchived
+  }
+
+  const nextStatus = patch.status ?? existing.status
+  const nextArchived = patch.isArchived ?? existing.isArchived
+  const wasInactiveTodo = existing.isArchived || existing.status !== 'todo'
+  if (wasInactiveTodo && !nextArchived && nextStatus === 'todo' && (existing.sortOrder ?? 0) === 0) {
+    const activeTodo = await db
+      .select({ id: boardItems.id, sortOrder: boardItems.sortOrder })
+      .from(boardItems)
+      .where(and(eq(boardItems.isArchived, false), eq(boardItems.status, 'todo')))
+
+    const maxOrder = activeTodo.reduce((max, row) => Math.max(max, row.sortOrder ?? 0), 0)
+    if (maxOrder > 0) {
+      updates.sortOrder = maxOrder + 1
+    }
   }
 
   await db.update(boardItems).set(updates).where(eq(boardItems.id, id))
@@ -618,4 +674,66 @@ export async function archiveBoardItem(
   id: string
 ): Promise<SerializedBoardItem | null> {
   return updateBoardItem(db, id, { isArchived: true })
+}
+
+export async function reorderBoardItems(
+  db: BoardDb,
+  orderedIds: string[]
+): Promise<SerializedBoardItem[]> {
+  if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+    throw new BoardValidationError('请提供有效的排序列表', 400)
+  }
+
+  const cleanRequestedIds: string[] = []
+  const seenRequested = new Set<string>()
+  for (const rawId of orderedIds) {
+    if (typeof rawId !== 'string' || !rawId.trim()) {
+      throw new BoardValidationError('请提供有效的排序列表', 400)
+    }
+    const id = rawId.trim()
+    if (!seenRequested.has(id)) {
+      seenRequested.add(id)
+      cleanRequestedIds.push(id)
+    }
+  }
+
+  await db.transaction(async (tx) => {
+    const activeTodo = await tx
+      .select()
+      .from(boardItems)
+      .where(and(eq(boardItems.isArchived, false), eq(boardItems.status, 'todo')))
+
+    if (activeTodo.length === 0) return
+
+    const sortedActive = [...activeTodo].sort(compareBoardRows)
+    const activeById = new Map(sortedActive.map((row) => [row.id, row]))
+
+    const finalOrder: BoardItemRow[] = []
+    const placedIds = new Set<string>()
+    for (const id of cleanRequestedIds) {
+      const row = activeById.get(id)
+      if (row) {
+        finalOrder.push(row)
+        placedIds.add(id)
+      }
+    }
+    for (const row of sortedActive) {
+      if (!placedIds.has(row.id)) {
+        finalOrder.push(row)
+      }
+    }
+
+    for (let i = 0; i < finalOrder.length; i += 1) {
+      const targetOrder = i + 1
+      const row = finalOrder[i]!
+      if ((row.sortOrder ?? 0) !== targetOrder) {
+        await tx
+          .update(boardItems)
+          .set({ sortOrder: targetOrder })
+          .where(eq(boardItems.id, row.id))
+      }
+    }
+  })
+
+  return listBoardItems(db, { status: 'todo', includeArchived: false })
 }

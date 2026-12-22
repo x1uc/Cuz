@@ -23,6 +23,7 @@ import {
   listBoardProjects,
   MAX_BOARD_ATTACHMENT_BYTES,
   MAX_BOARD_ATTACHMENTS,
+  reorderBoardItems,
   updateBoardItem
 } from './engine'
 
@@ -487,5 +488,60 @@ test('project tags can be created, updated, cleared, filtered, searched, and lis
     const clearedB = await updateBoardItem(db, b.id, { project: null })
     expect(clearedB?.project).toBeNull()
     expect(await listBoardProjects(db)).toEqual(['韩国版本'])
+  })
+})
+
+test('reorderBoardItems persists custom order across restarts and integrates new/reopened items cleanly', async () => {
+  await withIsolatedBoardDb(async (db) => {
+    setSystemTime(new Date('2026-12-22T11:00:00.000Z'))
+    const pLow = await createBoardItem(db, { title: 'Low task', priority: 'low' })
+    setSystemTime(new Date('2026-12-22T11:01:00.000Z'))
+    const pHigh = await createBoardItem(db, { title: 'High task', priority: 'high' })
+    setSystemTime(new Date('2026-12-22T11:02:00.000Z'))
+    const pMed = await createBoardItem(db, { title: 'Medium task', priority: 'medium' })
+
+    // Default order follows priority DESC: High -> Medium -> Low
+    expect((await listBoardItems(db, { includeDone: false })).map((i) => i.id)).toEqual([
+      pHigh.id,
+      pMed.id,
+      pLow.id
+    ])
+
+    // Reorder subset [Low, High] — Medium (omitted, e.g. concurrent IM task) is preserved at the tail
+    const reordered = await reorderBoardItems(db, [pLow.id, pHigh.id])
+    expect(reordered.map((i) => [i.id, i.sortOrder])).toEqual([
+      [pLow.id, 1],
+      [pHigh.id, 2],
+      [pMed.id, 3]
+    ])
+
+    // New xhigh task created after custom reorder inserts cleanly at index 0 ahead of existing priorities
+    setSystemTime(new Date('2026-12-22T11:03:00.000Z'))
+    const pXhigh = await createBoardItem(db, { title: 'Urgent new task', priority: 'xhigh' })
+    expect(pXhigh.sortOrder).toBe(1)
+
+    // Existing custom order among Low -> High -> Medium is preserved behind the urgent insertion
+    expect((await listBoardItems(db, { includeDone: false })).map((i) => [i.id, i.sortOrder])).toEqual([
+      [pXhigh.id, 1],
+      [pLow.id, 2],
+      [pHigh.id, 3],
+      [pMed.id, 4]
+    ])
+
+    // Reopening a done item (sortOrder = 0) appends after custom-ordered items instead of jumping to index 0
+    const doneLate = await createBoardItem(db, { title: 'Done earlier', status: 'done' })
+    expect(doneLate.sortOrder).toBe(0)
+    const reopened = await updateBoardItem(db, doneLate.id, { status: 'todo' })
+    expect(reopened?.sortOrder).toBe(5)
+    expect((await listBoardItems(db, { includeDone: false })).map((i) => i.id)).toEqual([
+      pXhigh.id,
+      pLow.id,
+      pHigh.id,
+      pMed.id,
+      doneLate.id
+    ])
+
+    // Invalid empty reorder list is rejected
+    await expect(reorderBoardItems(db, [])).rejects.toBeInstanceOf(BoardValidationError)
   })
 })
