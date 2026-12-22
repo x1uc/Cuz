@@ -13,6 +13,7 @@ export interface AgendaTarget {
   taskDate: string
   weekdayLabel: string
   id?: string | null
+  ids?: string[]
 }
 
 const CANDIDATE_BROWSER_PATHS = [

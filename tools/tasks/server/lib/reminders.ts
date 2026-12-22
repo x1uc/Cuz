@@ -24,6 +24,17 @@ export function formatTaskReminderMessage(task: SerializedTaskItem): string {
   return lines.join('\n')
 }
 
+export function formatTaskReminderBatchMessage(tasks: SerializedTaskItem[]): string {
+  if (tasks.length === 1) return formatTaskReminderMessage(tasks[0]!)
+  const remindTime = tasks[0]?.remindTime ?? ''
+  const lines = [`任务提醒（${remindTime}）`]
+  for (const [index, task] of tasks.entries()) {
+    lines.push(`${index + 1}. ${task.title}`)
+    if (task.notes) lines.push(`   备注：${task.notes}`)
+  }
+  return lines.join('\n')
+}
+
 export async function dispatchDueTaskReminders(
   db: TasksDb,
   send: TaskReminderSender,
@@ -57,6 +68,7 @@ export async function dispatchDueTaskReminders(
   let sentCount = 0
   let failedCount = 0
   const itemIds: string[] = []
+  const claimedByTime = new Map<string, Array<{ row: typeof dueRows[number]; serialized: SerializedTaskItem }>>()
 
   for (const row of dueRows) {
     const claimed = await db
@@ -73,8 +85,20 @@ export async function dispatchDueTaskReminders(
 
     itemIds.push(row.id)
     const serialized = serializeTaskItem({ ...row, remindedAt: now, updatedAt: now })
-    const text = formatTaskReminderMessage(serialized)
-    const dedupeKey = `tasks:reminder:${row.id}:${row.remindAt.getTime()}`
+    const group = claimedByTime.get(row.remindTime) ?? []
+    group.push({ row, serialized })
+    claimedByTime.set(row.remindTime, group)
+  }
+
+  for (const [remindTime, group] of claimedByTime) {
+    const tasks = group.map(entry => entry.serialized)
+    const first = group[0]!
+    const ids = tasks.map(task => task.id)
+    const labelIds = ids.join(',')
+    const text = formatTaskReminderBatchMessage(tasks)
+    const dedupeKey = group.length === 1
+      ? `tasks:reminder:${first.row.id}:${first.row.remindAt.getTime()}`
+      : `tasks:reminder:batch:${today}:${remindTime}:${[...ids].sort().join(',')}:${first.row.remindAt.getTime()}`
 
     try {
       const result = await send({
@@ -82,28 +106,32 @@ export async function dispatchDueTaskReminders(
         source: 'tasks',
         dedupeKey,
         async image() {
-          return renderAgenda(await listTasksForDate(db, today), serialized)
+          return renderAgenda(await listTasksForDate(db, today), {
+            taskDate: today,
+            weekdayLabel: first.serialized.weekdayLabel,
+            ids
+          })
         }
       })
       for (const delivery of result.results) {
         if (delivery.imageError) {
-          logger.warn(`[tasks] 日程图发送失败 (${row.id}, ${delivery.channelId}): ${delivery.imageError}`)
+          logger.warn(`[tasks] 日程图发送失败 (${labelIds}, ${delivery.channelId}): ${delivery.imageError}`)
         }
       }
       if (result.ok) {
-        sentCount += 1
+        sentCount += group.length
       } else {
-        failedCount += 1
+        failedCount += group.length
         const errors = result.results
           .filter(item => !item.ok && item.error)
           .map(item => `${item.channelId}: ${item.error}`)
           .join('; ')
-        logger.warn(`[tasks] 提醒推送未送达 (${row.id}): ${errors || '无可用渠道'}`)
+        logger.warn(`[tasks] 提醒推送未送达 (${labelIds}): ${errors || '无可用渠道'}`)
       }
     } catch (error) {
-      failedCount += 1
+      failedCount += group.length
       logger.warn(
-        `[tasks] 提醒推送异常 (${row.id}):`,
+        `[tasks] 提醒推送异常 (${labelIds}):`,
         error instanceof Error ? error.message : String(error)
       )
     }
@@ -179,10 +207,20 @@ export async function triggerTaskReminderTest(
     }
 
   const agendaTasks = activeTasks.length > 0 ? activeTasks : [target]
+  const matchedGroup = activeTasks.length > 0
+    ? activeTasks.filter(task => task.status === target.status && task.remindTime === target.remindTime)
+    : []
+  const targetGroup = matchedGroup.length > 0 ? matchedGroup : [target]
+  const targetIds = targetGroup.map(task => task.id)
+
   const delivery = await send({
-    text: formatTaskReminderMessage(target),
+    text: formatTaskReminderBatchMessage(targetGroup),
     source: 'tasks',
-    image: async () => renderAgenda(agendaTasks, target)
+    image: async () => renderAgenda(agendaTasks, {
+      taskDate: today,
+      weekdayLabel: target.weekdayLabel,
+      ids: targetIds
+    })
   })
 
   for (const item of delivery.results) {
@@ -195,7 +233,7 @@ export async function triggerTaskReminderTest(
     mode: 'test' as const,
     ok: delivery.ok,
     allSucceeded: delivery.allSucceeded,
-    taskTitle: target.title,
+    taskTitle: targetGroup.map(task => task.title).join('、'),
     results: delivery.results
   }
 }

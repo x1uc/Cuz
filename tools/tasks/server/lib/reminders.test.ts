@@ -213,3 +213,61 @@ test('triggerTaskReminderTest dispatches due tasks first and falls back to previ
     client.close()
   }
 })
+
+test('batches due tasks at the same remindTime into one combined message and one multi-highlighted PNG', async () => {
+  const previousTimeZone = process.env.WORKBENCH_TIMEZONE
+  process.env.WORKBENCH_TIMEZONE = 'Asia/Shanghai'
+  const { client, db } = await createTestDb()
+
+  // 2026-12-22 21:00 Asia/Shanghai
+  setSystemTime(new Date('2026-12-22T13:00:00.000Z'))
+
+  try {
+    const t1 = await createAdhocTask(db, {
+      taskDate: '2026-12-22',
+      title: '喷药',
+      remindTime: '22:00',
+      notes: '睡前记得'
+    })
+    const t2 = await createAdhocTask(db, {
+      taskDate: '2026-12-22',
+      title: '煮鸡蛋',
+      remindTime: '22:00'
+    })
+
+    const sent: SendChannelMessageInput[] = []
+    const send = async (input: SendChannelMessageInput): Promise<SendChannelMessageResult> => {
+      sent.push(input)
+      return { ok: true, allSucceeded: true, results: [{ channelId: 'wechat', ok: true, clientId: 'batch-1' }] }
+    }
+
+    const now22 = new Date('2026-12-22T14:00:00.000Z') // 22:00 Asia/Shanghai
+    const res = await dispatchDueTaskReminders(db, send, { now: now22 })
+    expect(res.sentCount).toBe(2)
+    expect(res.failedCount).toBe(0)
+    expect(res.itemIds).toEqual([t1.id, t2.id])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.text).toBe('任务提醒（22:00）\n1. 喷药\n   备注：睡前记得\n2. 煮鸡蛋')
+
+    const batchPng = await sent[0]!.image!()
+    expect(batchPng.subarray(1, 4).toString()).toBe('PNG')
+    expect(batchPng.readUInt32BE(16)).toBe(1200)
+
+    const todayTasks = await listTasksForDate(db, '2026-12-22')
+    const singlePng = await renderAgenda(todayTasks, { taskDate: '2026-12-22', weekdayLabel: '周二', id: t1.id })
+    const plainPng = await renderAgenda(todayTasks, { taskDate: '2026-12-22', weekdayLabel: '周二' })
+    expect(batchPng.equals(singlePng)).toBe(false)
+    expect(batchPng.equals(plainPng)).toBe(false)
+
+    // Subsequent poll does not re-send
+    const second = await dispatchDueTaskReminders(db, send, { now: new Date('2026-12-22T14:00:05.000Z') })
+    expect(second.sentCount).toBe(0)
+    expect(second.itemIds).toEqual([])
+    expect(sent).toHaveLength(1)
+  } finally {
+    setSystemTime()
+    if (previousTimeZone === undefined) delete process.env.WORKBENCH_TIMEZONE
+    else process.env.WORKBENCH_TIMEZONE = previousTimeZone
+    client.close()
+  }
+})

@@ -258,9 +258,14 @@
         empty.textContent = '当日暂无待办安排'
         list.append(empty)
       } else {
+        const activeIds = new Set(
+          Array.isArray(current.ids)
+            ? current.ids.filter(Boolean)
+            : (current.id ? [current.id] : [])
+        )
         for (const task of rows) {
           const row = template.content.firstElementChild.cloneNode(true)
-          const active = Boolean(current.id) && task.id === current.id
+          const active = activeIds.has(task.id)
           const done = task.status === 'done'
           row.classList.toggle('current', active)
           row.classList.toggle('done', done && !active)
