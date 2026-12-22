@@ -2,7 +2,7 @@
 import DatePicker from '../../internal/DatePicker.vue'
 import TimePicker24h from '../../internal/TimePicker24h.vue'
 
-useHead({ title: '任务 - Workbench' })
+useHead({ title: '日程提醒 - Workbench' })
 
 type TaskStatus = 'pending' | 'done' | 'cancelled'
 
@@ -388,7 +388,7 @@ const triggerReminderTest = async () => {
       <!-- Top Bar -->
       <header class="tk-topbar">
         <div class="tk-topbar-left">
-          <h1>任务</h1>
+          <h1>日程提醒</h1>
           <span v-if="activeTab === 'daily'" class="tk-progress">
             {{ stats.done }} / {{ stats.total }}
           </span>

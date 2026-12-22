@@ -2,7 +2,7 @@ import type { ToolManifest } from '../../app/types/tool'
 
 const manifest: ToolManifest = {
   id: 'tasks',
-  name: '任务',
+  name: '日程提醒',
   summary: '周一至周日任务模板、单日临时任务与 AI 定时提醒',
   route: '/tools/tasks',
   order: 2,

@@ -52,8 +52,8 @@ export default defineNitroPlugin(() => {
     server.registerTool(
       'tasks_create',
       {
-        title: '新增任务或周模板',
-        description: '新增一条带提醒时间的任务。传 date（如 2026-11-30，不传默认今天）创建某天的临时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
+        title: '新增定时日程或周模板',
+        description: '仅用于明确带具体 HH:mm 提醒时间的单日日程或每周固定重复模板（若为 `task ...` 开头或无具体提醒时间/周期的普通待办与接的活，请改用 board_create 写入任务看板）。传 date（如 2026-11-30，不传默认今天）创建某天的临时定时任务；传 weekday（1=周一…7=周日）或 weekdays 数组创建每周重复模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           title: z.string().min(1).describe('任务标题'),
           remindTime: z.string().describe('提醒时间，24小时制 HH:mm，例如 "09:00" 或 "21:30"'),
@@ -129,8 +129,8 @@ export default defineNitroPlugin(() => {
     server.registerTool(
       'tasks_complete',
       {
-        title: '完成任务',
-        description: '将指定 ID（tsk_xxx）的任务标记为已完成（done）。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
+        title: '完成定时日程任务',
+        description: '将日程提醒中指定 ID（tsk_xxx）的定时任务标记为已完成（done）；普通看板任务请用 board_update。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           id: z.string().min(1).describe('任务实例 ID，如 tsk_xxxxxxxxxxxx')
         }
@@ -156,8 +156,8 @@ export default defineNitroPlugin(() => {
     server.registerTool(
       'tasks_cancel',
       {
-        title: '取消任务',
-        description: '取消指定任务：传入任务实例 ID（tsk_xxx）将当天该任务标记为已取消（不影响周模板）；传入模板 ID（tpl_xxx）则停用该周模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
+        title: '取消定时日程任务',
+        description: '取消日程提醒中指定任务：传入任务实例 ID（tsk_xxx）将当天该定时任务标记为已取消（不影响周模板）；传入模板 ID（tpl_xxx）则停用该周模板。成功后工作台会自动发送最新日程图，回复只需极简一句话兜底。',
         inputSchema: {
           id: z.string().min(1).describe('任务实例 ID（tsk_xxx）或周模板 ID（tpl_xxx）')
         }
@@ -201,8 +201,8 @@ export default defineNitroPlugin(() => {
     server.registerTool(
       'tasks_list',
       {
-        title: '查看某天任务与周模板',
-        description: '查看指定日期（默认今天）的全部任务清单（含由周模板展开的任务与临时任务），可选一并返回周一至周日的模板列表。单日查询时工作台会自动发送日程图，回复只需极简一句话兜底；传 includeTemplates 时再完整列出模板。',
+        title: '查看某天日程提醒与周模板',
+        description: '查看日程提醒中指定日期（默认今天）的按时提醒任务清单（含由周模板展开的任务与单日定时任务），可选一并返回周一至周日的模板列表；普通未定时间的待办请调用 board_list。单日查询时工作台会自动发送日程图，回复只需极简一句话兜底；传 includeTemplates 时再完整列出模板。',
         inputSchema: {
           date: z.string().optional().describe('要查询的日期 YYYY-MM-DD，默认今天'),
           includeTemplates: z.boolean().optional().describe('是否一并返回周一至周日的重复模板（默认 false）')
