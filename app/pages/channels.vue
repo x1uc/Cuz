@@ -13,7 +13,13 @@ const pendingChannelId = ref<string | null>(null)
 const savingSettings = ref(false)
 const requestError = ref('')
 const pinInputs = reactive<Record<string, string>>({})
+const credentialForms = reactive<Record<string, { token: string; chatId: string; origin: string }>>({})
 const deliveryNotes = reactive<Record<string, { ok: boolean; text: string }>>({})
+
+function getCredentialForm(channelId: string) {
+  credentialForms[channelId] ??= { token: '', chatId: '', origin: '' }
+  return credentialForms[channelId]
+}
 
 const controller = new AbortController()
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -119,6 +125,9 @@ async function runChannelAction(
     if (payload.action === 'pin') {
       pinInputs[channelId] = ''
     }
+    if (payload.action === 'bind' && credentialForms[channelId]) {
+      credentialForms[channelId].token = ''
+    }
     if (response.delivery) {
       const item = response.delivery.results[0]
       deliveryNotes[channelId] = response.delivery.ok
@@ -219,7 +228,11 @@ onBeforeUnmount(() => {
 
             <template v-if="item.status.state === 'connected'">
               <p class="ch-hint">
-                给微信里的 ClawBot 发一条私聊消息，例如「今天有什么任务？」
+                {{
+                  item.meta.id === 'wechat'
+                    ? '给微信里的 ClawBot 发一条私聊消息，例如「今天有什么任务？」'
+                    : `已连接${item.status.accountLabel ? `（${item.status.accountLabel}）` : ''}，直接给机器人发私聊消息即可操作工作台。`
+                }}
               </p>
               <div class="ch-actions">
                 <button
@@ -285,6 +298,19 @@ onBeforeUnmount(() => {
                   </form>
                 </div>
               </div>
+              <div v-else-if="item.status.detail" class="ch-pairing-box">
+                <p class="ch-pairing-detail" role="status">{{ item.status.detail }}</p>
+                <div class="ch-actions">
+                  <button
+                    type="button"
+                    class="ch-btn ch-btn-secondary"
+                    :disabled="pendingChannelId === item.meta.id"
+                    @click="runChannelAction(item.meta.id, { action: 'disconnect' })"
+                  >
+                    取消绑定
+                  </button>
+                </div>
+              </div>
               <p v-else class="ch-muted" role="status">正在生成二维码…</p>
             </template>
 
@@ -302,6 +328,55 @@ onBeforeUnmount(() => {
                   {{ pendingChannelId === item.meta.id ? '正在连接…' : '扫码绑定' }}
                 </button>
               </div>
+              <form
+                v-else-if="item.meta.authMode === 'credentials'"
+                class="ch-cred-form"
+                @submit.prevent="runChannelAction(item.meta.id, {
+                  action: 'bind',
+                  token: getCredentialForm(item.meta.id).token,
+                  chatId: getCredentialForm(item.meta.id).chatId || undefined,
+                  origin: getCredentialForm(item.meta.id).origin || undefined
+                })"
+              >
+                <label class="ch-cred-field">
+                  <span>Bot Token</span>
+                  <input
+                    v-model.trim="getCredentialForm(item.meta.id).token"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="从 @BotFather 获取的 Bot Token"
+                    required
+                  >
+                </label>
+                <div class="ch-cred-row">
+                  <label class="ch-cred-field">
+                    <span>Chat ID（可选）</span>
+                    <input
+                      v-model.trim="getCredentialForm(item.meta.id).chatId"
+                      type="text"
+                      inputmode="numeric"
+                      placeholder="留空则发送验证码自动配对"
+                    >
+                  </label>
+                  <label class="ch-cred-field">
+                    <span>API 地址（可选）</span>
+                    <input
+                      v-model.trim="getCredentialForm(item.meta.id).origin"
+                      type="url"
+                      placeholder="默认 https://api.telegram.org"
+                    >
+                  </label>
+                </div>
+                <div class="ch-actions">
+                  <button
+                    type="submit"
+                    class="ch-btn ch-btn-primary"
+                    :disabled="pendingChannelId === item.meta.id"
+                  >
+                    {{ pendingChannelId === item.meta.id ? '正在验证…' : '连接绑定' }}
+                  </button>
+                </div>
+              </form>
             </template>
           </article>
         </div>
@@ -530,6 +605,63 @@ onBeforeUnmount(() => {
 
 .ch-pin-form input {
   width: 176px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--wb-border-strong);
+  background: var(--wb-surface);
+  font-size: 14px;
+}
+
+.ch-btn-secondary {
+  background: transparent;
+  color: var(--wb-ink);
+  border-color: var(--wb-border-strong);
+}
+
+.ch-btn-secondary:hover:not(:disabled) {
+  background: var(--wb-hover);
+}
+
+.ch-pairing-box {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--wb-accent);
+  background: var(--wb-accent-soft);
+}
+
+.ch-pairing-detail {
+  margin: 0;
+  font-family: var(--wb-font-mono);
+  font-size: 13px;
+  color: var(--wb-ink);
+  word-break: break-word;
+}
+
+.ch-cred-form {
+  display: grid;
+  gap: 12px;
+}
+
+.ch-cred-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.ch-cred-field {
+  display: grid;
+  gap: 6px;
+}
+
+.ch-cred-field span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink);
+}
+
+.ch-cred-field input {
+  width: 100%;
   min-height: 40px;
   padding: 8px 12px;
   border: 1px solid var(--wb-border-strong);
